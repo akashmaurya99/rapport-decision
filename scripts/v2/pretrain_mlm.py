@@ -225,7 +225,11 @@ def main() -> None:
             scaler.load_state_dict(payload["scaler"])
         generator.set_state(payload["generator"])
         start_step = int(payload.get("step", 0))
-        start_micro = int(payload.get("micro", start_step * args.accum))
+        # New checkpoints store both ``step`` (optimizer steps) and ``micro``.
+        # v2.0/v2.1 checkpoints predate ``micro`` and stored the micro-batch
+        # counter in ``step``; treating that as optimizer steps would skip the
+        # entire resumed run.
+        start_micro = int(payload.get("micro", start_step))
         best_dev = float(payload.get("best_dev", float("inf")))
         print(f"[pretrain] resumed at step {start_step} (best dev {best_dev:.4f})")
 
