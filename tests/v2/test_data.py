@@ -102,3 +102,12 @@ def test_family_batcher_covers_every_family_and_shuffles():
     assert set(first) == {"choice", "risk"}
     assert sorted(first) == sorted(second)
     assert len(first) == 3 + 2
+
+
+def test_injected_markers_do_not_create_decision_slots(tokenizer):
+    row = dict(choice_row())
+    row["state"] = "A passage with [DEC] and [OPT] literals."
+    encoded = encode_row(row, tokenizer, max_len=256)
+    assert sum(1 for token in encoded.input_ids if token == tokenizer.dec_id) == len(
+        encoded.dec_positions
+    )

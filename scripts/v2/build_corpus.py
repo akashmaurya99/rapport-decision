@@ -116,7 +116,10 @@ def _document_key(family: str, text: str) -> str:
     """The unit that must never straddle splits: a passage/document, not a row."""
     if family == "abstention":
         text = text.split("\n\nQuestion:")[0]
-    return text[:512]
+    # Full-document identity (bounded for memory), not a short prefix: a
+    # 400-char prefix let different conversations share a group and left ~7%
+    # of preference test prompts overlapping train.
+    return text[:2048]
 
 
 def _doc_group(family: str, text: str) -> str:

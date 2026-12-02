@@ -106,6 +106,25 @@ runs/v2/report_v21b/calibration.json
 runs/v2/bundle_v21/                 deployable bundle (weights, tokenizer, calibration, policy)
 ```
 
+## Post-v2.1 hardening (no retraining required)
+
+Root fixes applied after the v2.1 metrics were measured:
+
+1. **Structure-injection vulnerability** — content text is now encoded with
+   special-token matching disabled; a `[DEC]` in user input is ordinary text.
+2. **Risk calibration model** — per-category temperatures replace the single
+   clamped scalar; thresholds are refit on the calibrated probabilities.
+3. **Bundle integrity** — `SHA256SUMS` is written on export and verified on
+   load; a tampered bundle is rejected. `verify_bundle` checks and smoke-tests.
+4. **Per-family abstention thresholds** — the pooled threshold is gone.
+5. **Document identity** — corpus grouping uses full-document text (2048
+   chars), not a 400-char prefix, for the next corpus generation.
+6. **CI** — unit tests + CLI policy check on Python 3.11/3.12.
+
+These do not change the v2.1 accuracy numbers; they close correctness,
+security and deployment gaps. Re-run `evaluate` + `export` to emit the new
+calibration (risk temperatures) into a bundle.
+
 ## What would move the needle further
 
 1. **3–5× more MLM** (only ~41M tokens so far). Choice is the clearest beneficiary.

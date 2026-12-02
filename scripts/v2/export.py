@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import torch  # noqa: E402
 
+from src.v2.bundle import write_checksums  # noqa: E402
 from src.v2.config import V2Config  # noqa: E402
 from src.v2.model import RapportV2  # noqa: E402
 from src.v2.predictor import Calibration, Predictor  # noqa: E402
@@ -70,7 +71,8 @@ def main() -> None:
     predictor = Predictor(model, tokenizer, config, device="cpu", calibration=calibration)
     path = predictor.save_bundle(args.out)
     (path / "README.md").write_text(README)
-    print(f"[export] bundle -> {path}")
+    write_checksums(path)
+    print(f"[export] bundle -> {path} (SHA256SUMS written)")
     print(f"[export] params={model.parameter_count()}")
 
 

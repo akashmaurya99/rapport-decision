@@ -98,3 +98,12 @@ def test_calibration_temperature_is_applied(tokenizer):
     tempered = predictor.predict(request)
     assert max(tempered.probabilities) < max(raw.probabilities) + 1e-6
     assert abs(sum(tempered.probabilities) - 1.0) < 1e-5
+
+
+def test_tampered_bundle_is_rejected(tokenizer, tmp_path):
+    predictor = _predictor(tokenizer)
+    path = predictor.save_bundle(tmp_path / "bundle")
+    assert (path / "SHA256SUMS").is_file()
+    (path / "config.json").write_text("{}")
+    with pytest.raises(ValueError):
+        Predictor.from_bundle(path, device="cpu")

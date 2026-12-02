@@ -53,6 +53,14 @@ class V2Tokenizer:
 
     def __init__(self, tokenizer) -> None:  # noqa: ANN001 - external type
         self._tok = tokenizer
+        # Content-only encoding: same BPE model/decoder, but without the added
+        # special tokens. Text containing "[DEC]" or "[OPT]" is then encoded as
+        # ordinary characters and can never forge the structure.
+        from tokenizers import Tokenizer
+
+        self._plain = Tokenizer(tokenizer.model)
+        self._plain.pre_tokenizer = tokenizer.pre_tokenizer
+        self._plain.decoder = tokenizer.decoder
         self._special_ids = {name: tokenizer.token_to_id(name) for name in SPECIAL_TOKENS}
         missing = [name for name, value in self._special_ids.items() if value is None]
         if missing:
@@ -110,9 +118,25 @@ class V2Tokenizer:
     # -- text ----------------------------------------------------------------
 
     def encode(self, text: str) -> list[int]:
+        """Raw encode: special tokens in ``text`` are matched atomically.
+
+        Use this only for trusted structural strings (tests, marker assembly).
+        User-provided content must go through :meth:`encode_text`.
+        """
         if not isinstance(text, str):
             raise TypeError(f"text must be a str, got {type(text).__name__}")
         return list(self._tok.encode(text, add_special_tokens=False).ids)
+
+    def encode_text(self, text: str) -> list[int]:
+        """Encode untrusted content without special-token matching.
+
+        This is the only method the data/inference paths use for goal, state and
+        option text. A literal ``[DEC]`` in user input becomes ordinary tokens,
+        so it cannot forge an option boundary or a decision slot.
+        """
+        if not isinstance(text, str):
+            raise TypeError(f"text must be a str, got {type(text).__name__}")
+        return list(self._plain.encode(text, add_special_tokens=False).ids)
 
     def decode(self, ids: Iterable[int]) -> str:
         return self._tok.decode([int(i) for i in ids], skip_special_tokens=False)

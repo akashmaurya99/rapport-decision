@@ -61,7 +61,11 @@ def apply_temperature(logits: Tensor, temperature: float) -> Tensor:
     return logits.float() / float(temperature)
 
 
-def fit_binary_temperature(logits: Tensor, targets: Tensor) -> float:
+def fit_binary_temperature(
+    logits: Tensor,
+    targets: Tensor,
+    bounds: tuple[float, float] = TEMPERATURE_BOUNDS,
+) -> float:
     """Temperature for a binary head (risk / answerability)."""
     logits = logits.float().detach().flatten()
     targets = targets.float().detach().flatten()
@@ -71,7 +75,7 @@ def fit_binary_temperature(logits: Tensor, targets: Tensor) -> float:
         return 1.0
     log_t = torch.zeros((), requires_grad=True)
     optimizer = torch.optim.LBFGS([log_t], lr=0.1, max_iter=100)
-    low, high = TEMPERATURE_BOUNDS
+    low, high = bounds
 
     def closure() -> Tensor:
         optimizer.zero_grad()
@@ -82,6 +86,29 @@ def fit_binary_temperature(logits: Tensor, targets: Tensor) -> float:
 
     optimizer.step(closure)
     return float(torch.exp(log_t).clamp(low, high).item())
+
+
+def fit_risk_temperatures(
+    logits: Tensor,
+    targets: Tensor,
+    bounds: tuple[float, float] = (0.25, 10.0),
+) -> dict[str, float]:
+    """One temperature per risk category.
+
+    A single scalar for eight independent heads is the wrong model: categories
+    have very different prevalence and confidence. Each category is fitted on
+    its own calibration column, with the same degeneracy guards.
+    """
+    if logits.dim() != 2 or logits.shape != targets.shape:
+        raise ValueError("risk logits and targets must be [N, C] with equal shape")
+    if logits.shape[1] != len(RISK_CATEGORIES):
+        raise ValueError(
+            f"expected {len(RISK_CATEGORIES)} risk columns, got {logits.shape[1]}"
+        )
+    return {
+        name: fit_binary_temperature(logits[:, index], targets[:, index], bounds)
+        for index, name in enumerate(RISK_CATEGORIES)
+    }
 
 
 def fit_risk_thresholds(

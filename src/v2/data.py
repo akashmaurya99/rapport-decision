@@ -217,9 +217,9 @@ def _encode_core(
     max_len: int,
 ) -> EncodedRow:
     n_options = len(texts)
-    goal_ids = tokenizer.encode(goal.strip())
-    state_ids = tokenizer.encode(state.strip())
-    option_ids = [tokenizer.encode(text) for text in texts]
+    goal_ids = tokenizer.encode_text(goal.strip())
+    state_ids = tokenizer.encode_text(state.strip())
+    option_ids = [tokenizer.encode_text(text) for text in texts]
 
     # Fixed cost: [CLS], task, [GOAL], [STATE], [SEP], and [OPT]+[DEC] per option.
     fixed = 5 + 2 * n_options

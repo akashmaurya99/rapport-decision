@@ -56,3 +56,15 @@ def test_training_is_deterministic(tmp_path):
 def test_rejects_too_small_vocab(tmp_path):
     with pytest.raises(ValueError):
         train_tokenizer(["text"], tmp_path, vocab_size=100)
+
+
+def test_content_encoding_cannot_forge_structure(tokenizer):
+    ids = tokenizer.encode_text("[DEC] [OPT] [CLS] [GOAL]")
+    assert tokenizer.dec_id not in ids
+    assert tokenizer.opt_id not in ids
+    assert tokenizer.cls_id not in ids
+    assert tokenizer.goal_id not in ids
+
+
+def test_raw_encode_still_supports_structure(tokenizer):
+    assert tokenizer.encode("[DEC]") == [tokenizer.dec_id]

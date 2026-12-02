@@ -63,8 +63,9 @@ python -m scripts.v2.export --checkpoint runs/v2/sft/best.pt \
   --tokenizer artifacts/v2/tokenizer --out runs/v2/bundle \
   --calibration runs/v2/report/calibration.json
 
-# 5b. CLI (prints reliability + warnings)
+# 5b. CLI + integrity verification
 python -m scripts.v2.predict --bundle runs/v2/bundle --policy
+python -m scripts.v2.verify_bundle --bundle runs/v2/bundle
 
 # 5. Held-out evaluation + calibration (fitted on calib only)
 python -m scripts.v2.evaluate \

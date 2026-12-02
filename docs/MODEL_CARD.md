@@ -97,6 +97,18 @@ Per-family abstention thresholds (5% selective-error budget): probability
    gold slice was used. Outputs are not a substitute for human review in
    high-stakes settings.
 
+## Security and integrity
+
+- **No structure injection.** Goal/state/option text is encoded with
+  special-token matching disabled (`V2Tokenizer.encode_text`), so a literal
+  `[DEC]`, `[OPT]` or `[CLS]` in user input cannot forge a marker or a decision
+  slot. This is enforced at the single content-encoding entry point.
+- **Bundle integrity.** Export writes `SHA256SUMS`; `from_bundle` verifies it
+  and refuses a tampered bundle. `scripts.v2.verify_bundle` checks all files,
+  loads the model and runs a smoke prediction.
+- **CI.** `.github/workflows/ci.yml` runs the v2 test suite and the CLI policy
+  check on Python 3.11/3.12.
+
 ## Ethical and operational notes
 
 - Do not use the model for medical, legal, hiring, credit, or safety-critical

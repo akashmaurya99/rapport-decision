@@ -84,3 +84,14 @@ def test_coverage_curve_is_monotone_in_coverage():
     curve = coverage_curve([0.9, 0.8, 0.2, 0.1], [1, 1, 0, 0], steps=4)
     coverages = [point[0] for point in curve]
     assert coverages == sorted(coverages)
+
+
+def test_risk_temperatures_are_per_category():
+    from src.v2.calibration import fit_risk_temperatures
+
+    torch.manual_seed(1)
+    logits = torch.randn(400, len(RISK_CATEGORIES)) * 3
+    targets = (torch.rand(400, len(RISK_CATEGORIES)) < 0.2).float()
+    temperatures = fit_risk_temperatures(logits, targets)
+    assert set(temperatures) == set(RISK_CATEGORIES)
+    assert all(value > 0 for value in temperatures.values())

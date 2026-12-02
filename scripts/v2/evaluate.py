@@ -25,6 +25,7 @@ from src.v2.calibration import (  # noqa: E402
     apply_temperature,
     fit_abstention_threshold,
     fit_binary_temperature,
+    fit_risk_temperatures,
     fit_risk_thresholds,
     fit_temperature,
 )
@@ -169,27 +170,41 @@ def main() -> None:
             ood_tensors = infer_family(model, ood[family], tokenizer, config.max_len, device)
             ood_report[family] = evaluate_family(family, ood_tensors, temperature)
 
-    # Risk thresholds from calib.
+    # Risk: per-category temperature, then thresholds fitted on the
+    # calibrated calibration probabilities (never on test).
     if calib.get("risk"):
         calib_tensors = infer_family(model, calib["risk"], tokenizer, config.max_len, device)
-        probs = torch.sigmoid(calib_tensors["binary"].float())
-        thresholds = fit_risk_thresholds(probs, calib_tensors["label_risk"], max_fpr=0.05)
+        calib_logits = calib_tensors["binary"].float()
+        calib_target = calib_tensors["label_risk"]
+        risk_temperatures = fit_risk_temperatures(calib_logits, calib_target)
+        calibration_payload["risk_temperatures"] = risk_temperatures
+        temperature = torch.tensor(
+            [risk_temperatures[name] for name in RISK_CATEGORIES],
+            dtype=calib_logits.dtype,
+        )
+        calib_probs = torch.sigmoid(calib_logits / temperature)
+        thresholds = fit_risk_thresholds(calib_probs, calib_target, max_fpr=0.05)
         calibration_payload["risk_thresholds"] = thresholds
         if "risk" in report:
             test_tensors = infer_family(model, test["risk"], tokenizer, config.max_len, device)
-            test_probs = torch.sigmoid(test_tensors["binary"].float())
+            test_logits = test_tensors["binary"].float()
+            test_probs = torch.sigmoid(test_logits / temperature)
+            test_target = test_tensors["label_risk"]
             fired = torch.stack(
                 [test_probs[:, i] >= thresholds[name] for i, name in enumerate(RISK_CATEGORIES)],
                 dim=1,
             ).float()
-            report["risk"]["f1_at_calibrated_thresholds"] = macro_f1(fired, test_tensors["label_risk"])
-            report["risk"]["balanced_accuracy_at_thresholds"] = balanced_accuracy(fired, test_tensors["label_risk"])
-            # Binary temperature on all risk logits.
-            temperature = fit_binary_temperature(
-                calib_tensors["binary"], calib_tensors["label_risk"]
+            report["risk"]["f1_at_calibrated_thresholds"] = macro_f1(fired, test_target)
+            report["risk"]["balanced_accuracy_at_thresholds"] = balanced_accuracy(fired, test_target)
+            report["risk"]["brier_macro"] = float(
+                sum(brier(test_probs[:, i], test_target[:, i]) for i in range(len(RISK_CATEGORIES)))
+                / len(RISK_CATEGORIES)
             )
-            calibration_payload["temperatures"]["risk"] = temperature
-            report["risk"]["binary_temperature"] = temperature
+            report["risk"]["nll_macro"] = float(
+                sum(nll(test_probs[:, i], test_target[:, i]) for i in range(len(RISK_CATEGORIES)))
+                / len(RISK_CATEGORIES)
+            )
+            report["risk"]["risk_temperatures"] = risk_temperatures
 
     # Abstention thresholds: per family, fitted on calib. A pooled threshold is
     # kept only for backward compatibility; it is never used when a family

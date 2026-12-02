@@ -24,6 +24,7 @@ from .config import (
     SCHEMA_VERSION,
     V2Config,
 )
+from .bundle import has_checksums, verify_checksums, write_checksums
 from .data import encode_decision
 from .policy import as_dict as policy_dict
 from .policy import family_policy
@@ -88,6 +89,7 @@ class DecisionResult:
 class Calibration:
     temperatures: dict[str, float] = field(default_factory=dict)
     risk_thresholds: dict[str, float] = field(default_factory=dict)
+    risk_temperatures: dict[str, float] = field(default_factory=dict)
     abstention_threshold: float | None = None
     abstention_thresholds: dict[str, float] = field(default_factory=dict)
 
@@ -102,6 +104,10 @@ class Calibration:
             risk_thresholds={
                 str(key): float(value)
                 for key, value in payload.get("risk_thresholds", {}).items()
+            },
+            risk_temperatures={
+                str(key): float(value)
+                for key, value in payload.get("risk_temperatures", {}).items()
             },
             abstention_threshold=payload.get("abstention_threshold"),
             abstention_thresholds={
@@ -134,6 +140,8 @@ class Predictor:
         from .model import RapportV2
 
         path = Path(directory)
+        if has_checksums(path):
+            verify_checksums(path)
         payload = json.loads((path / "config.json").read_text())
         if int(payload.get("schema_version", -1)) != SCHEMA_VERSION:
             raise ValueError(
@@ -173,12 +181,14 @@ class Predictor:
                     {
                         "temperatures": self.calibration.temperatures,
                         "risk_thresholds": self.calibration.risk_thresholds,
+                        "risk_temperatures": self.calibration.risk_temperatures,
                         "abstention_threshold": self.calibration.abstention_threshold,
                         "abstention_thresholds": self.calibration.abstention_thresholds,
                     },
                     indent=2,
                 )
             )
+        write_checksums(path)
         return path
 
     @torch.no_grad()
@@ -235,10 +245,18 @@ class Predictor:
         )
         probabilities = torch.softmax(safe_logits / temperature, dim=-1).cpu()
         scores = output.scores.float().cpu()
-        risk_temperature = 1.0
-        if self.calibration and family == "risk":
-            risk_temperature = self.calibration.temperatures.get("risk", 1.0)
-        binary = torch.sigmoid(output.binary_logits.float() / risk_temperature).cpu()
+        binary_logits = output.binary_logits.float()
+        if self.calibration and family == "risk" and self.calibration.risk_temperatures:
+            temperatures = torch.tensor(
+                [
+                    float(self.calibration.risk_temperatures.get(name, 1.0))
+                    for name in RISK_CATEGORIES
+                ],
+                dtype=binary_logits.dtype,
+                device=binary_logits.device,
+            )
+            binary_logits = binary_logits / temperatures
+        binary = torch.sigmoid(binary_logits).cpu()
 
         results: list[DecisionResult] = []
         for index, item in enumerate(encoded):

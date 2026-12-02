@@ -99,6 +99,8 @@ different taxonomy.
 - `risk_thresholds[category]` — per-category threshold at FPR ≤ 5% on calib
   (fail-closed: a category without enough evidence gets `1.01`, i.e. never
   fires);
+- `risk_temperatures[category]` — one temperature per risk category (a single
+  scalar for eight independent heads is not a valid calibration model);
 - `abstention_thresholds[family]` — per-family confidence below which a human
   must review (the pooled `abstention_threshold` is kept only for backward
   compatibility). v2.1: probability 0.914 (28% auto coverage), abstention
@@ -119,7 +121,16 @@ versioned with the weights; never edit it by hand.
 
 ## Checksums
 
-After export:
+`export` and `Predictor.save_bundle` write `SHA256SUMS` automatically, and
+`Predictor.from_bundle` refuses a bundle whose digests do not match. Verify
+explicitly with:
+
+```bash
+python -m scripts.v2.verify_bundle --bundle runs/v2/bundle_v21
+```
+
+It checks every file, loads the model, and runs a deterministic smoke
+prediction. Manual fallback:
 
 ```bash
 cd runs/v2/bundle
