@@ -88,6 +88,11 @@ def main() -> None:
     dev = group_by_family(read_rows(os.path.join(args.data_dir, "dev.parquet")))
     test = group_by_family(read_rows(os.path.join(args.data_dir, "test.parquet")))
     report: dict[str, object] = {}
+    calibration_payload: dict[str, object] = {
+        "temperatures": {},
+        "risk_thresholds": {},
+        "abstention_threshold": None,
+    }
 
     for family, rows in test.items():
         if not rows:
@@ -106,6 +111,7 @@ def main() -> None:
                     dev_tensors["logits"], dev_tensors["label_gold"].long()
                 )
                 entry["temperature"] = temperature
+                calibration_payload["temperatures"][family] = temperature
                 entry["calibrated"] = listwise_report(
                     apply_temperature(logits, temperature), gold
                 )
@@ -139,6 +145,7 @@ def main() -> None:
                     dev_probs, dev_tensors["label_risk"], max_fpr=0.05
                 )
                 entry["thresholds"] = thresholds
+                calibration_payload["risk_thresholds"] = thresholds
                 fired = torch.stack(
                     [
                         probs[:, i] >= thresholds[name]
@@ -158,7 +165,9 @@ def main() -> None:
         print(f"[eval] {family}: {entry}")
 
     save_json(os.path.join(args.out, "report.json"), report)
+    save_json(os.path.join(args.out, "calibration.json"), calibration_payload)
     print(f"[eval] wrote {os.path.join(args.out, 'report.json')}")
+    print(f"[eval] wrote {os.path.join(args.out, 'calibration.json')}")
 
 
 if __name__ == "__main__":

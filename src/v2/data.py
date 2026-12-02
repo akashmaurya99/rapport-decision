@@ -154,6 +154,31 @@ def _allocate(lengths: Sequence[int], capacity: int) -> list[int]:
     return shares
 
 
+def encode_decision(
+    family: str,
+    goal: str,
+    state: str,
+    options: Sequence[str],
+    tokenizer: V2Tokenizer,
+    max_len: int = 768,
+) -> EncodedRow:
+    """Encode a request without requiring training labels.
+
+    Used by inference. Validates only what the encoder itself needs; the
+    training path goes through :func:`encode_row` and its label contract.
+    """
+    if family not in FAMILY_TO_ID:
+        raise CorpusRowError(f"unknown family {family!r}")
+    texts = _option_texts(options)
+    if not 2 <= len(texts) <= 8:
+        raise CorpusRowError(f"{family} needs 2..8 options, got {len(texts)}")
+    if not isinstance(goal, str) or not goal.strip():
+        raise CorpusRowError("goal must be a non-empty string")
+    if not isinstance(state, str) or not state.strip():
+        raise CorpusRowError("state must be a non-empty string")
+    return _encode_core(family, goal, state, texts, tokenizer, max_len)
+
+
 def encode_row(
     row: Mapping[str, Any],
     tokenizer: V2Tokenizer,
@@ -171,12 +196,27 @@ def encode_row(
     also sees the other options (listwise context).
     """
     validate_corpus_row(row)
-    family = str(row["family"])
-    texts = _option_texts(row["options"])
-    n_options = len(texts)
+    return _encode_core(
+        str(row["family"]),
+        str(row["goal"]),
+        str(row["state"]),
+        _option_texts(row["options"]),
+        tokenizer,
+        max_len,
+    )
 
-    goal_ids = tokenizer.encode(str(row["goal"]).strip())
-    state_ids = tokenizer.encode(str(row["state"]).strip())
+
+def _encode_core(
+    family: str,
+    goal: str,
+    state: str,
+    texts: Sequence[str],
+    tokenizer: V2Tokenizer,
+    max_len: int,
+) -> EncodedRow:
+    n_options = len(texts)
+    goal_ids = tokenizer.encode(goal.strip())
+    state_ids = tokenizer.encode(state.strip())
     option_ids = [tokenizer.encode(text) for text in texts]
 
     # Fixed cost: [CLS], task, [GOAL], [STATE], [SEP], and [OPT]+[DEC] per option.

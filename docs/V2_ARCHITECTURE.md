@@ -148,7 +148,7 @@ Rules enforced by the builder:
 | choice | `cais/mmlu` auxiliary_train (RACE/ARC-style passages) | MIT | real gold |
 | preference | `Anthropic/hh-rlhf` full text | MIT | real chosen/rejected |
 | scoring | `nvidia/HelpSteer2` helpfulness/correctness/coherence | CC-BY-4.0 | real 0..4 Likert |
-| probability | `fever/fever` (+ MMLU answer-verification fallback) | CC-BY-SA-3.0 | real SUPPORTS/REFUTES/NEI |
+| probability | `copenlu/fever_gold_evidence` (FEVER) + MMLU answer-verification fallback | CC-BY-SA-3.0 | real SUPPORTS/REFUTES/NEI |
 | abstention | `rajpurkar/squad_v2` | CC-BY-SA-4.0 | real `is_impossible` |
 | risk | `nvidia/Aegis-AI-Content-Safety-Dataset-2.0` | CC-BY-4.0 | real category names |
 

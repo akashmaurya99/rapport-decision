@@ -69,7 +69,7 @@ python -m scripts.v2.evaluate \
 | choice | `cais/mmlu` auxiliary_train | MIT | real gold option |
 | preference | `Anthropic/hh-rlhf` | MIT | real chosen/rejected (full text) |
 | scoring | `nvidia/HelpSteer2` | CC-BY-4.0 | real 0–4 Likert per attribute |
-| probability | `fever/fever` | CC-BY-SA-3.0 | real SUPPORTS/REFUTES |
+| probability | `copenlu/fever_gold_evidence` | CC-BY-SA-3.0 | real SUPPORTS/REFUTES |
 | abstention | `rajpurkar/squad_v2` | CC-BY-SA-4.0 | real `is_impossible` |
 | risk | `nvidia/Aegis-AI-Content-Safety-Dataset-2.0` | CC-BY-4.0 | real category names |
 
@@ -95,8 +95,11 @@ docs/              architecture and root-cause analysis
 ## Status (honest)
 
 The v2 pipeline is **implemented and smoke-tested end to end** on CPU
-(tokenizer → MLM → SFT → calibrated evaluation). It has **not yet been trained
-on the real corpus**, so this repository makes **no accuracy claim**. The
+(tokenizer → MLM → SFT → calibrated evaluation), and the corrected corpus has
+been built: **202,533 rows** (train 161,538 / dev 20,470 / test 20,525) across
+all six families, with balanced labels (abstention 15,980/15,841; choice gold
+uniform; preference 16,080/15,825). The GPU training run is the next step, so
+this repository still makes **no accuracy claim**. The
 previous "0.788 accuracy" belonged to v1 and was an artifact of a data bug
 (gold always in option slot 0); it has been removed with the v1 code.
 

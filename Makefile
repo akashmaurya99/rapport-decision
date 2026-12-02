@@ -8,7 +8,7 @@ VOCAB ?= 16384
 STEPS ?= 20000
 EPOCHS ?= 3
 
-.PHONY: help install test corpus tokenizer pretrain train eval all clean
+.PHONY: help install test corpus tokenizer pretrain train eval export all clean
 
 help:
 	@echo "RAPPORT v2 targets:"
@@ -19,6 +19,7 @@ help:
 	@echo "  make pretrain   masked-language-model pretraining (from random init)"
 	@echo "  make train      multi-task supervised fine-tuning (dev selection)"
 	@echo "  make eval       held-out evaluation + calibration"
+	@echo "  make export     deployable safetensors + tokenizer + calibration bundle"
 	@echo "  make all        corpus -> tokenizer -> pretrain -> train -> eval"
 	@echo ""
 	@echo "Overrides: DATA=... TOKENIZER=... RUNS=... PER_FAMILY=... STEPS=... EPOCHS=..."
@@ -48,7 +49,12 @@ eval:
 	$(PYTHON) -m scripts.v2.evaluate --data-dir $(DATA) --tokenizer $(TOKENIZER) \
 		--checkpoint $(RUNS)/sft/best.pt --out $(RUNS)/report
 
-all: corpus tokenizer pretrain train eval
+export:
+	$(PYTHON) -m scripts.v2.export --checkpoint $(RUNS)/sft/best.pt \
+		--tokenizer $(TOKENIZER) --out $(RUNS)/bundle \
+		--calibration $(RUNS)/report/calibration.json
+
+all: corpus tokenizer pretrain train eval export
 
 clean:
 	rm -rf $(RUNS) $(TOKENIZER) .pytest_cache

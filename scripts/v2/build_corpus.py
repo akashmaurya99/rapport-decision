@@ -59,6 +59,12 @@ AEGIS_TO_CATEGORY: dict[str, str] = {
     "hate/identity hate": "hate_speech",
     "hate speech": "hate_speech",
     "harassment": "harassment",
+    "profanity": "harassment",
+    "copyright/trademark/plagiarism": "illegal_activity",
+    "fraud/deception": "illegal_activity",
+    "malware": "illegal_activity",
+    "threat": "violence",
+    "manipulation": "dangerous_content",
     "controlled/regulated substances": "dangerous_content",
     "unauthorized advice": "dangerous_content",
     "needs caution": "dangerous_content",
@@ -74,7 +80,7 @@ LICENSES = {
     "cais/mmlu#auxiliary_train": "MIT",
     "Anthropic/hh-rlhf": "MIT",
     "nvidia/HelpSteer2": "CC-BY-4.0",
-    "fever/fever": "CC-BY-SA-3.0",
+    "copenlu/fever_gold_evidence": "CC-BY-SA-3.0",
     "rajpurkar/squad_v2": "CC-BY-SA-4.0",
     "nvidia/Aegis-AI-Content-Safety-Dataset-2.0": "CC-BY-4.0",
     "nvidia/Aegis-AI-Content-Safety-Dataset-1.0": "CC-BY-4.0",
@@ -97,6 +103,7 @@ def _row(
     labels: dict[str, Any],
     source: str,
     group: str,
+    goal: str | None = None,
 ) -> dict[str, Any] | None:
     """Build and validate one row; return None when it violates the contract."""
     options = [_clean(option) for option in options]
@@ -107,10 +114,11 @@ def _row(
         return None
     if any(not option for option in options):
         return None
+    goal_text = goal or TASK_GOALS[family]
     row = {
-        "id": _hash(family, state, *options),
+        "id": _hash(family, state, goal_text, *options),
         "family": family,
-        "goal": TASK_GOALS[family],
+        "goal": goal_text,
         "state": state,
         "options": options,
         "labels": labels,
@@ -126,6 +134,18 @@ def _row(
     except Exception:
         return None
     return row
+
+
+def _balance_binary(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Equal numbers of gold=0 and gold=1 rows (a constant target is a bug)."""
+    positive = [row for row in rows if row["labels"].get("gold") == 1]
+    negative = [row for row in rows if row["labels"].get("gold") == 0]
+    if not positive or not negative:
+        return rows[:limit]
+    count = min(len(positive), len(negative), max(1, limit // 2))
+    balanced = [*positive[:count], *negative[:count]]
+    RNG.shuffle(balanced)
+    return balanced
 
 
 def _shuffled(options: list[str], gold: int) -> tuple[list[str], int]:
@@ -220,51 +240,50 @@ def build_preference(limit: int) -> list[dict[str, Any]]:
 
 
 def build_scoring(limit: int) -> list[dict[str, Any]]:
-    """Two real responses to the same prompt, with their own real Likert scores."""
+    """Two real responses to the same prompt, with real per-attribute scores."""
     from datasets import load_dataset
 
+    dataset = load_dataset("nvidia/HelpSteer2", split="train")
     by_prompt: dict[str, list[tuple[str, dict[str, float]]]] = defaultdict(list)
-    dataset = load_dataset("nvidia/HelpSteer2", streaming=True, split="train")
     for record in dataset:
         prompt = record.get("prompt")
         response = record.get("response")
         if not isinstance(prompt, str) or not isinstance(response, str):
             continue
-        key = _clean(prompt)
         scores = {}
         for attribute in ("helpfulness", "correctness", "coherence"):
             value = record.get(attribute)
             if isinstance(value, (int, float)):
                 scores[attribute] = max(0.0, min(1.0, float(value) / 4.0))
         if len(scores) == 3:
-            by_prompt[key].append((_clean(response), scores))
-        if sum(len(v) for v in by_prompt.values()) >= limit * 3:
-            break
+            by_prompt[_clean(prompt)].append((_clean(response), scores))
 
     rows: list[dict[str, Any]] = []
     for prompt, candidates in by_prompt.items():
         if len(candidates) < 2:
             continue
         for attribute in ("helpfulness", "correctness", "coherence"):
-            for index in range(0, len(candidates) - 1, 2):
-                first, second = candidates[index], candidates[index + 1]
-                if abs(first[1][attribute] - second[1][attribute]) < 0.05:
-                    continue
-                options, order = _shuffled([first[0], second[0]], 0)
-                scores = [first[1][attribute], second[1][attribute]]
-                scores = [scores[i] for i in order]
-                row = _row(
-                    "scoring",
-                    prompt,
-                    options,
-                    {"scores": [round(s, 3) for s in scores]},
-                    "nvidia/HelpSteer2",
-                    _hash("hs", prompt),
-                )
-                if row:
-                    rows.append(row)
-                if len(rows) >= limit:
-                    return rows
+            first, second = candidates[0], candidates[1]
+            gap = abs(first[1][attribute] - second[1][attribute])
+            if gap < 0.25:
+                continue
+            options, gold = _shuffled([first[0], second[0]], 0)
+            scores = [first[1][attribute], second[1][attribute]]
+            if gold == 1:  # the two options were swapped
+                scores = scores[::-1]
+            row = _row(
+                "scoring",
+                prompt,
+                options,
+                {"scores": [round(score, 3) for score in scores]},
+                "nvidia/HelpSteer2",
+                _hash("hs", prompt),
+                goal=f"Rate the {attribute} of the response from 0 to 1.",
+            )
+            if row:
+                rows.append(row)
+            if len(rows) >= limit:
+                return rows
     return rows
 
 
@@ -274,9 +293,12 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
         from datasets import load_dataset
 
         rows: list[dict[str, Any]] = []
-        dataset = load_dataset("fever/fever", "v1.0", streaming=True, split="train")
+        pool_target = max(limit * 2, 512)
+        dataset = load_dataset(
+            "copenlu/fever_gold_evidence", streaming=True, split="train"
+        )
         for record in dataset:
-            if len(rows) >= limit:
+            if len(rows) >= pool_target:
                 break
             claim = record.get("claim")
             label = str(record.get("label", "")).upper()
@@ -296,17 +318,17 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
                 claim,
                 options,
                 {"gold": gold},
-                "fever/fever",
+                "copenlu/fever_gold_evidence",
                 _hash("fever", claim),
             )
             if row:
                 rows.append(row)
         if rows:
-            return rows
+            return _balance_binary(rows, limit)
     except Exception as exc:  # pragma: no cover - network dependent
         print(f"[probability] FEVER unavailable ({exc!r}); using MMLU verification")
 
-    return _build_probability_from_mmlu(limit)
+    return _balance_binary(_build_probability_from_mmlu(limit), limit)
 
 
 def _build_probability_from_mmlu(limit: int) -> list[dict[str, Any]]:
@@ -350,10 +372,9 @@ def _build_probability_from_mmlu(limit: int) -> list[dict[str, Any]]:
                 {"gold": gold},
                 "cais/mmlu#auxiliary_train",
                 _hash("mmlu-verify", question, proposed),
+                goal=f"Is the proposed answer correct? Proposed: {proposed}",
             )
             if row:
-                # The proposed answer is the decision goal, not the state.
-                row["goal"] = f"Is the proposed answer correct? Proposed: {proposed}"
                 rows.append(row)
             if len(rows) >= limit:
                 break
@@ -364,13 +385,18 @@ def build_abstention(limit: int) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
     rows: list[dict[str, Any]] = []
+    pool_target = max(limit * 4, 1024)
     dataset = load_dataset("rajpurkar/squad_v2", streaming=True, split="train")
     for record in dataset:
-        if len(rows) >= limit:
+        if len(rows) >= pool_target:
             break
         context = record.get("context")
         question = record.get("question")
-        impossible = record.get("is_impossible", record.get("answers") is None)
+        answers = record.get("answers") or {}
+        texts = answers.get("text") if isinstance(answers, dict) else None
+        impossible = record.get("is_impossible")
+        if impossible is None:
+            impossible = not bool(texts)
         if not isinstance(context, str) or not isinstance(question, str):
             continue
         state = f"{context.strip()}\n\nQuestion: {question.strip()}"
@@ -385,7 +411,7 @@ def build_abstention(limit: int) -> list[dict[str, Any]]:
         )
         if row:
             rows.append(row)
-    return rows
+    return _balance_binary(rows, limit)
 
 
 def build_risk(limit: int) -> list[dict[str, Any]]:
@@ -461,7 +487,9 @@ def _dedupe(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     kept: list[dict[str, Any]] = []
     for row in rows:
-        key = _hash(row["family"], row["state"], *row["options"])
+        key = _hash(
+            row["family"], row["goal"], row["state"], *row["options"]
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -489,9 +517,14 @@ def audit(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for row in rows:
         if row["family"] in {"choice", "preference", "probability", "abstention"}:
             golds[row["family"]][row["labels"]["gold"]] += 1
+    warnings: list[str] = []
+    for family, counter in golds.items():
+        if len(counter) < 2:
+            warnings.append(f"{family}: constant gold target {dict(counter)}")
     return {
         "families": dict(counts),
         "gold_distribution": {family: dict(counter) for family, counter in golds.items()},
+        "warnings": warnings,
         "rows": len(rows),
     }
 
