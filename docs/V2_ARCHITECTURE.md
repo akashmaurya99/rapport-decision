@@ -1,6 +1,6 @@
 # RAPPORT v2 — architecture and training design
 
-Status: implementation design, Dec 2026.
+Status: implemented and audited, Dec 2026.
 Supersedes the v1 marker/cosine model in `src/model/`. v1 remains only as a
 legacy compatibility path until the v2 pipeline reaches parity.
 
@@ -42,8 +42,14 @@ learned projection with a listwise loss, not a cosine.
 
 * `[DEC]` is a dedicated learned decision token **after** each option span.
   Its final hidden state is the option representation used by every head.
-* The encoder is fully bidirectional, so each `[DEC]` sees the goal, the state,
-  every option and the other decision slots (listwise context).
+* The encoder is bidirectional inside each span. Option spans are
+  **block-isolated**: a token attends to the header (goal/state) and its own
+  option block only, so options cannot contaminate each other (NDM, arXiv
+  2610.25553). Every option span reuses the same logical positions, so option
+  order is not signal.
+* A small permutation-equivariant fusion layer runs over the `[DEC]` vectors
+  after the trunk, restoring the explicit listwise comparison. It is
+  zero-initialised (identity at the start).
 * `<task:{family}>` is one atomic special token per family, so the model never
   has to infer the task from the goal wording.
 * No option letters (A/B/C/D) are ever fed to the model — position/letter bias
@@ -65,11 +71,12 @@ tokens ──► token embedding (16k) + RoPE
         ──► 12 × [RMSNorm → bidirectional MHA → residual
                   RMSNorm → SwiGLU FFN → residual]
         ──► final RMSNorm
-             ├── [CLS] ──────────────► confidence head
-             └── [DEC]_j ──► + family embedding ──► LayerNorm ──► MLP
-                              ├── listwise choice logit   s_j
-                              ├── per-option score       q_j ∈ [0,1]
-                              └── per-slot binary logit  b_j
+             └── [DEC]_j ──► + family embedding ──► RMSNorm ──► MLP
+                              ├── fusion layer over all [DEC] vectors
+                              ├── listwise choice logit        s_j
+                              ├── ordinal score distribution    q_j ∈ [0,1]
+                              └── per-slot binary logit        b_j
+             confidence = calibrated max_j softmax(s)_j
 ```
 
 * d_model 512, 8 heads, 12 layers, SwiGLU hidden 1408 → **~46M params**.
@@ -82,12 +89,16 @@ tokens ──► token embedding (16k) + RoPE
 
 | Family | Options | Head | Loss |
 |---|---|---|---|
-| choice | k real candidates | listwise `s_j` | softmax CE (+ BT margin term) |
+| choice | k real candidates | listwise `s_j` | softmax CE |
 | preference | 2 real responses | listwise `s_j` | softmax CE = Bradley–Terry |
-| scoring | k real candidates | `q_j` regression | SmoothL1 + pairwise ranking |
-| probability | `["true","false"]` | binary `b_j` | soft-target BCE |
-| abstention | `["answerable","unanswerable"]` | binary `b_j` | BCE |
-| risk | 8 declared category names | 8 independent `b_j` | BCE with corpus `pos_weight` |
+| scoring | k real candidates | CORAL ordinal `q_j` | CORAL + pairwise ranking |
+| probability | neutral claim carriers | listwise `s_j` | softmax CE |
+| abstention | neutral answerability carriers | listwise `s_j` | softmax CE |
+| risk | 8 declared category names | 8 independent `b_j` | asymmetric loss (ASL) |
+
+`probability` and `abstention` use *neutral* option wording and shuffle the
+slot per row, so the model cannot follow the literal label token instead of the
+state (Laya issue #156; NDM position controls).
 
 `probability` and `abstention` are **separate heads with separate labels**; the
 v1 alias is removed. Risk categories are the declared taxonomy below, stored as
@@ -107,12 +118,11 @@ real names in the corpus and mapped once, in code, to slots 0..7.
    `[PAD] [UNK] [CLS] [SEP] [GOAL] [STATE] [OPT] [DEC]` and 6 task tokens.
    Saved as `tokenizer.json` next to the checkpoint; the vocab size is read
    from the artifact, never hard-coded.
-2. **Self-supervised pretraining**: masked language modelling, 15% mask rate,
-   80/10/10 replacement, whole-word masking, seq 512, on the unlabeled corpus
-   text plus Wikipedia. This is *our* pretraining, from random init.
-   Rationale: ELECTRA-style replaced-token detection is more sample-efficient
-   (Clark et al., 2020) but needs a second network; MLM is the robust baseline
-   and can be upgraded without changing the fine-tuning contract.
+2. **Self-supervised pretraining**: masked language modelling (20% mask,
+   80/10/10) on the **same joint layout** the supervised stage uses. This is
+   *our* pretraining, from random init. Training on the SFT layout is
+   deliberate: `[DEC]` is the only input to every head, so it must be in
+   distribution before fine-tuning. Markers and task tokens are never masked.
 3. **Supervised multi-task fine-tuning** on the six families, dev-based
    checkpoint selection, then calibration on a split never used for selection.
 
@@ -135,11 +145,14 @@ Rules enforced by the builder:
   the budget allocator, which preserves the tail.
 * Option order is shuffled with a seeded RNG and every label is remapped.
 * Gold-index distribution is asserted uniform per family (±2%).
-* Dedup (exact + MinHash) happens **before** splitting; split is group-disjoint
-  and source-aware; there is no post-hoc 13-gram quarantine that hollows out
-  dev/test.
+* Dedup happens **before** splitting. The split unit is a **document**, not a
+  row: the group key is a content prefix shared by every family, so a passage
+  or prompt cannot appear in train and test under two task names. Splits are
+  70/10/10/8/2 (train/dev/calib/test/ood); calibration uses `calib`, never the
+  dev split used for checkpoint selection. There is no post-hoc 13-gram
+  quarantine that hollows out dev/test.
 * `(state, options)` may not carry two different labels for the same family.
-* At least one entire source per family is held out as OOD.
+* A document-disjoint `ood` split (2%) is emitted and reported separately.
 
 ### Sources (permissive only)
 
@@ -168,15 +181,21 @@ ToxicChat, SciFact, RACE — non-commercial or unclear provenance.
 
 ## 9. Evaluation (enterprise metric set)
 
-* choice/preference: accuracy, normalised accuracy `(acc − 1/k)/(1 − 1/k)`,
+* choice/preference: accuracy, chance-corrected accuracy
+  `(acc − 1/k)/(1 − 1/k)`, multiclass NLL/Brier, top-label ECE,
   per-option-count breakdown, permutation invariance (5 shuffles).
-* scoring: MAE, Spearman ρ, Kendall τ.
-* probability/abstention: accuracy@0.5, AUROC, Brier, NLL, ECE (15-bin and
-  adaptive), reliability slope.
-* risk: per-category AUROC/AUPRC/F1, macro-F1, worst-class recall @ FPR ≤ 1%.
+* scoring: MAE, normalised MAE vs the row-mean baseline, tie-corrected
+  Spearman ρ, pairwise accuracy.
+* probability/abstention: accuracy, multiclass NLL, multiclass Brier, top-label
+  ECE, selective accuracy @50/70/90%.
+* risk: per-category AUROC/AUPRC/F1, macro-F1 over all declared categories,
+  balanced accuracy, calibrated thresholds at FPR ≤ 5% (fail-closed on
+  categories without enough dev evidence).
 * Selective prediction: risk–coverage curve, AURC, selective accuracy at 50/70/90%.
 * OOD: the held-out sources above, reported separately.
 * Reproducibility: 3 seeds for the final table, mean ± std; latency p50/p95 on CPU.
+* OOD: the document-disjoint `ood` split, reported separately.
+* Calibration: fitted on `calib`, never on the dev split used for selection.
 
 ## 10. Definition of done
 

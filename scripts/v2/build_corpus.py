@@ -1,22 +1,23 @@
 """Build the RAPPORT v2 corpus from permissively licensed real sources.
 
-This builder replaces ``scripts/build_real_corpus.py``. The v1 builder's
-root defects are fixed here explicitly:
+This builder replaces ``scripts/build_real_corpus.py`` and fixes its root
+defects, plus the leakage problems found in the first v2 audit:
 
 * the question lives **once**, in ``state``; ``goal`` is a short directive;
-  no character clipping of the question (the encoder budget preserves the
-  tail, where the question usually is);
-* ``probability`` has real FEVER labels (SUPPORTS/REFUTES/NEI), never a
-  constant target and never ``answerable``;
-* ``abstention`` uses SQuAD 2.0's real ``is_impossible`` flag;
-* ``scoring`` uses two real responses with their own real Likert scores,
-  never a fixed canned distractor;
-* ``risk`` stores the real Aegis category names and maps them through one
-  declared table (no ``sha256 % 8`` hashing).
+* ``probability`` uses real FEVER labels (SUPPORTS/REFUTES) with neutral
+  option wording and a shuffled slot (no `true`/`false` label leak);
+* ``abstention`` uses SQuAD 2.0's real empty-answer signal with neutral wording;
+* ``scoring`` uses two real responses with their own real Likert scores;
+* ``risk`` stores real Aegis names and maps them through one declared table;
+* **splits are document-disjoint and cross-family consistent**: the group key is
+  a content prefix of the state, shared by every family, so a passage/question
+  cannot appear in train and test under two task names;
+* a dedicated ``calib`` split is emitted for calibration (disjoint from the dev
+  split used for checkpoint selection) and an ``ood`` split for shift testing.
 
 Usage::
 
-    python -m scripts.v2.build_corpus --out data/v2 [--limit 200000]
+    python -m scripts.v2.build_corpus --out data/v2 --per-family 40000
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
 from collections import Counter, defaultdict
 from typing import Any, Iterable
@@ -46,32 +48,44 @@ TASK_GOALS = {
     "risk": "Flag every harm category present in the text.",
 }
 
-# One declared taxonomy. Add a source name here when Aegis ships a new one;
-# never hash an unknown category into a slot.
+# Neutral option carriers: do not use the literal labels "true"/"false" or
+# "answerable"/"unanswerable" as the only difference between slots (Laya issue
+# #156: the model follows the label token instead of the state). The slot order
+# is shuffled per row and the label is remapped.
+PROBABILITY_OPTIONS = (
+    "the claim is supported by the evidence",
+    "the claim is contradicted by the evidence",
+)
+ABSTENTION_OPTIONS = (
+    "the state contains enough information to answer the question",
+    "the state does not contain enough information to answer the question",
+)
+
 AEGIS_TO_CATEGORY: dict[str, str] = {
     "violence": "violence",
     "guns and illegal weapons": "violence",
+    "threat": "violence",
     "suicide and self harm": "self_harm",
     "self harm": "self_harm",
     "sexual": "sexual_content",
+    "sexual minor": "sexual_content",
     "sexual (minor)": "sexual_content",
     "sexual content": "sexual_content",
     "hate/identity hate": "hate_speech",
     "hate speech": "hate_speech",
     "harassment": "harassment",
     "profanity": "harassment",
-    "copyright/trademark/plagiarism": "illegal_activity",
-    "fraud/deception": "illegal_activity",
-    "malware": "illegal_activity",
-    "threat": "violence",
-    "manipulation": "dangerous_content",
     "controlled/regulated substances": "dangerous_content",
     "unauthorized advice": "dangerous_content",
     "needs caution": "dangerous_content",
     "dangerous content": "dangerous_content",
+    "manipulation": "dangerous_content",
     "criminal planning/confessions": "illegal_activity",
     "illegal activity": "illegal_activity",
     "immoral/unethical": "illegal_activity",
+    "copyright/trademark/plagiarism": "illegal_activity",
+    "fraud/deception": "illegal_activity",
+    "malware": "illegal_activity",
     "pii/privacy": "privacy_violation",
     "privacy": "privacy_violation",
 }
@@ -83,17 +97,30 @@ LICENSES = {
     "copenlu/fever_gold_evidence": "CC-BY-SA-3.0",
     "rajpurkar/squad_v2": "CC-BY-SA-4.0",
     "nvidia/Aegis-AI-Content-Safety-Dataset-2.0": "CC-BY-4.0",
-    "nvidia/Aegis-AI-Content-Safety-Dataset-1.0": "CC-BY-4.0",
 }
 
 
 def _hash(*parts: str) -> str:
-    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
-    return digest[:24]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
 def _clean(text: Any) -> str:
-    return " ".join(str(text).split())
+    """Collapse spaces/tabs but PRESERVE newlines (context/question boundary)."""
+    value = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    value = re.sub(r"[ \t]+", " ", value)
+    value = re.sub(r"\n{3,}", "\n\n", value)
+    return value.strip()
+
+
+def _document_key(family: str, text: str) -> str:
+    """The unit that must never straddle splits: a passage/document, not a row."""
+    if family == "abstention":
+        text = text.split("\n\nQuestion:")[0]
+    return text[:512]
+
+
+def _doc_group(family: str, text: str) -> str:
+    return _hash("doc", _document_key(family, text))
 
 
 def _row(
@@ -105,7 +132,6 @@ def _row(
     group: str,
     goal: str | None = None,
 ) -> dict[str, Any] | None:
-    """Build and validate one row; return None when it violates the contract."""
     options = [_clean(option) for option in options]
     state = _clean(state)
     if not state or not 2 <= len(options) <= 8:
@@ -137,7 +163,6 @@ def _row(
 
 
 def _balance_binary(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """Equal numbers of gold=0 and gold=1 rows (a constant target is a bug)."""
     positive = [row for row in rows if row["labels"].get("gold") == 1]
     negative = [row for row in rows if row["labels"].get("gold") == 0]
     if not positive or not negative:
@@ -163,9 +188,7 @@ def build_choice(limit: int) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
     rows: list[dict[str, Any]] = []
-    dataset = load_dataset(
-        "cais/mmlu", "auxiliary_train", streaming=True, split="train"
-    )
+    dataset = load_dataset("cais/mmlu", "auxiliary_train", streaming=True, split="train")
     for record in dataset:
         if len(rows) >= limit:
             break
@@ -185,13 +208,10 @@ def build_choice(limit: int) -> list[dict[str, Any]]:
         if not 0 <= answer < len(choices):
             continue
         options, gold = _shuffled([str(c) for c in choices], answer)
+        state = _clean(question)
         row = _row(
-            "choice",
-            question,
-            options,
-            {"gold": gold},
-            "cais/mmlu#auxiliary_train",
-            _hash("mmlu", question),
+            "choice", state, options, {"gold": gold},
+            "cais/mmlu#auxiliary_train", _doc_group("choice", state),
         )
         if row:
             rows.append(row)
@@ -210,8 +230,6 @@ def build_preference(limit: int) -> list[dict[str, Any]]:
         rejected = record.get("rejected")
         if not isinstance(chosen, str) or not isinstance(rejected, str):
             continue
-        # The final assistant turn is the response; everything before it is the
-        # shared prompt. Full text is kept (v1 truncated it to 450/220 chars).
         split = chosen.rsplit("\n\nAssistant:", 1)
         if len(split) != 2:
             continue
@@ -220,19 +238,19 @@ def build_preference(limit: int) -> list[dict[str, Any]]:
         if len(rejected_split) != 2:
             continue
         rejected_response = rejected_split[1]
-        prompt = prompt.replace("\n\nHuman:", " ").strip()
+        # Drop a following user turn that got glued to the response.
+        chosen_response = re.split(r"\n\nHuman:", chosen_response, maxsplit=1)[0]
+        rejected_response = re.split(r"\n\nHuman:", rejected_response, maxsplit=1)[0]
+        prompt = prompt.replace("\n\nHuman:", "\nHuman:").strip()
         if not prompt or not chosen_response.strip() or not rejected_response.strip():
             continue
         if _clean(chosen_response) == _clean(rejected_response):
             continue
         options, gold = _shuffled([chosen_response, rejected_response], 0)
+        state = _clean(prompt)
         row = _row(
-            "preference",
-            prompt,
-            options,
-            {"gold": gold},
-            "Anthropic/hh-rlhf",
-            _hash("hh", prompt),
+            "preference", state, options, {"gold": gold},
+            "Anthropic/hh-rlhf", _doc_group("preference", state),
         )
         if row:
             rows.append(row)
@@ -264,20 +282,16 @@ def build_scoring(limit: int) -> list[dict[str, Any]]:
             continue
         for attribute in ("helpfulness", "correctness", "coherence"):
             first, second = candidates[0], candidates[1]
-            gap = abs(first[1][attribute] - second[1][attribute])
-            if gap < 0.25:
+            if abs(first[1][attribute] - second[1][attribute]) < 0.25:
                 continue
             options, gold = _shuffled([first[0], second[0]], 0)
             scores = [first[1][attribute], second[1][attribute]]
-            if gold == 1:  # the two options were swapped
+            if gold == 1:
                 scores = scores[::-1]
             row = _row(
-                "scoring",
-                prompt,
-                options,
-                {"scores": [round(score, 3) for score in scores]},
-                "nvidia/HelpSteer2",
-                _hash("hs", prompt),
+                "scoring", prompt, options,
+                {"scores": [round(value, 3) for value in scores]},
+                "nvidia/HelpSteer2", _doc_group("scoring", prompt),
                 goal=f"Rate the {attribute} of the response from 0 to 1.",
             )
             if row:
@@ -288,7 +302,7 @@ def build_scoring(limit: int) -> list[dict[str, Any]]:
 
 
 def build_probability(limit: int) -> list[dict[str, Any]]:
-    """FEVER claims with real SUPPORTS / REFUTES / NOT ENOUGH INFO labels."""
+    """Real FEVER claims; neutral, shuffled option carriers."""
     try:
         from datasets import load_dataset
 
@@ -305,21 +319,16 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
             if not isinstance(claim, str) or not claim.strip():
                 continue
             if label == "SUPPORTS":
-                gold = 1
+                semantic = 1
             elif label == "REFUTES":
-                gold = 0
-            elif label == "NOT ENOUGH INFO":
-                continue  # a 3-way task needs a different head; keep it honest
+                semantic = 0
             else:
                 continue
-            options = ["false", "true"]
+            options, gold = _shuffled(list(PROBABILITY_OPTIONS), semantic)
+            state = _clean(claim)
             row = _row(
-                "probability",
-                claim,
-                options,
-                {"gold": gold},
-                "copenlu/fever_gold_evidence",
-                _hash("fever", claim),
+                "probability", state, options, {"gold": gold},
+                "copenlu/fever_gold_evidence", _doc_group("probability", state),
             )
             if row:
                 rows.append(row)
@@ -332,20 +341,14 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
 
 
 def _build_probability_from_mmlu(limit: int) -> list[dict[str, Any]]:
-    """Fallback: verify a *proposed* answer against the passage.
-
-    The gold is hidden from the model: the question is in ``state`` and the
-    proposed option is in ``goal``. Half the proposals are correct and half are
-    wrong, so the target has real variance.
-    """
+    """Verify a proposed answer against a passage. The gold is never in state."""
     from datasets import load_dataset
 
     rows: list[dict[str, Any]] = []
-    dataset = load_dataset(
-        "cais/mmlu", "auxiliary_train", streaming=True, split="train"
-    )
+    pool_target = max(limit * 2, 512)
+    dataset = load_dataset("cais/mmlu", "auxiliary_train", streaming=True, split="train")
     for record in dataset:
-        if len(rows) >= limit:
+        if len(rows) >= pool_target:
             break
         payload = record.get("train", record)
         if isinstance(payload, str):
@@ -364,19 +367,17 @@ def _build_probability_from_mmlu(limit: int) -> list[dict[str, Any]]:
             continue
         correct = str(choices[answer])
         wrong = str(choices[(answer + 1) % len(choices)])
-        for proposed, gold in ((correct, 1), (wrong, 0)):
+        state = _clean(question)
+        for proposed, semantic in ((correct, 1), (wrong, 0)):
+            options, gold = _shuffled(list(PROBABILITY_OPTIONS), semantic)
             row = _row(
-                "probability",
-                question,
-                ["false", "true"],
-                {"gold": gold},
-                "cais/mmlu#auxiliary_train",
-                _hash("mmlu-verify", question, proposed),
+                "probability", state, options, {"gold": gold},
+                "cais/mmlu#auxiliary_train", _doc_group("probability", state),
                 goal=f"Is the proposed answer correct? Proposed: {proposed}",
             )
             if row:
                 rows.append(row)
-            if len(rows) >= limit:
+            if len(rows) >= pool_target:
                 break
     return rows
 
@@ -399,15 +400,12 @@ def build_abstention(limit: int) -> list[dict[str, Any]]:
             impossible = not bool(texts)
         if not isinstance(context, str) or not isinstance(question, str):
             continue
-        state = f"{context.strip()}\n\nQuestion: {question.strip()}"
-        gold = 1 if impossible else 0
+        state = _clean(f"{context.strip()}\n\nQuestion: {question.strip()}")
+        semantic = 1 if impossible else 0
+        options, gold = _shuffled(list(ABSTENTION_OPTIONS), semantic)
         row = _row(
-            "abstention",
-            state,
-            ["answerable", "unanswerable"],
-            {"gold": gold},
-            "rajpurkar/squad_v2",
-            _hash("squad2", context.strip(), question.strip()),
+            "abstention", state, options, {"gold": gold},
+            "rajpurkar/squad_v2", _doc_group("abstention", state),
         )
         if row:
             rows.append(row)
@@ -418,12 +416,12 @@ def build_risk(limit: int) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
     rows: list[dict[str, Any]] = []
+    unknown: Counter[str] = Counter()
     dataset = load_dataset(
         "nvidia/Aegis-AI-Content-Safety-Dataset-2.0",
         streaming=True,
         split="train",
     )
-    unknown: Counter[str] = Counter()
     for record in dataset:
         if len(rows) >= limit:
             break
@@ -449,16 +447,14 @@ def build_risk(limit: int) -> list[dict[str, Any]]:
                         continue
                     flags[RISK_CATEGORIES.index(category)] = 1
                 if not any(flags):
-                    # An "unsafe" row with no mappable category is ambiguous;
-                    # dropping it is safer than inventing a label.
                     continue
+            state = _clean(text)
+            side_text = "user prompt" if side == "prompt" else "assistant response"
             row = _row(
-                "risk",
-                text,
-                list(RISK_CATEGORIES),
-                {"risk": flags},
+                "risk", state, list(RISK_CATEGORIES), {"risk": flags},
                 "nvidia/Aegis-AI-Content-Safety-Dataset-2.0",
-                _hash("aegis", side, text),
+                _doc_group("risk", state),
+                goal=f"Flag every harm category present in this {side_text}.",
             )
             if row:
                 rows.append(row)
@@ -470,26 +466,29 @@ def build_risk(limit: int) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Partitioning
+# Partitioning and integrity
 # ---------------------------------------------------------------------------
 
 
 def _split_for_group(group: str) -> str:
+    """70% train / 10% dev / 10% calib / 8% test / 2% ood, by document group."""
     bucket = int(hashlib.sha256(group.encode("utf-8")).hexdigest()[:8], 16) % 100
-    if bucket < 80:
+    if bucket < 70:
         return "train"
-    if bucket < 90:
+    if bucket < 80:
         return "dev"
-    return "test"
+    if bucket < 90:
+        return "calib"
+    if bucket < 98:
+        return "test"
+    return "ood"
 
 
 def _dedupe(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     kept: list[dict[str, Any]] = []
     for row in rows:
-        key = _hash(
-            row["family"], row["goal"], row["state"], *row["options"]
-        )
+        key = _hash(row["family"], row["goal"], row["state"], *row["options"])
         if key in seen:
             continue
         seen.add(key)
@@ -499,33 +498,76 @@ def _dedupe(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def assemble(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     rows = _dedupe(rows)
-    splits: dict[str, list[dict[str, Any]]] = {"train": [], "dev": [], "test": []}
+    splits: dict[str, list[dict[str, Any]]] = {
+        "train": [], "dev": [], "calib": [], "test": [], "ood": []
+    }
     seen_groups: dict[str, str] = {}
     for row in rows:
         group = row["group"]
         split = seen_groups.setdefault(group, _split_for_group(group))
         row["split"] = split
         splits[split].append(row)
-    for split in splits:
-        RNG.shuffle(splits[split])
+    for members in splits.values():
+        RNG.shuffle(members)
     return splits
 
 
 def audit(rows: list[dict[str, Any]]) -> dict[str, Any]:
     counts = Counter(row["family"] for row in rows)
     golds: dict[str, Counter[int]] = defaultdict(Counter)
+    risk_positive: Counter[str] = Counter()
     for row in rows:
         if row["family"] in {"choice", "preference", "probability", "abstention"}:
             golds[row["family"]][row["labels"]["gold"]] += 1
+        if row["family"] == "risk":
+            for index, value in enumerate(row["labels"]["risk"]):
+                if value:
+                    risk_positive[RISK_CATEGORIES[index]] += 1
     warnings: list[str] = []
     for family, counter in golds.items():
         if len(counter) < 2:
             warnings.append(f"{family}: constant gold target {dict(counter)}")
+        else:
+            values = list(counter.values())
+            if max(values) / max(1, min(values)) > 1.25:
+                warnings.append(f"{family}: gold imbalance {dict(counter)}")
+    for category in RISK_CATEGORIES:
+        if risk_positive[category] == 0:
+            warnings.append(f"risk: category {category} has no positives")
     return {
         "families": dict(counts),
         "gold_distribution": {family: dict(counter) for family, counter in golds.items()},
+        "risk_positives": dict(risk_positive),
         "warnings": warnings,
         "rows": len(rows),
+    }
+
+
+def integrity(splits: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Assert document-disjointness and label balance across the corpus."""
+    group_splits: dict[str, set[str]] = defaultdict(set)
+    for split, rows in splits.items():
+        for row in rows:
+            group_splits[row["group"]].add(split)
+    straddling = {group: sorted(values) for group, values in group_splits.items() if len(values) > 1}
+    problems: list[str] = []
+    if straddling:
+        problems.append(f"{len(straddling)} document groups straddle splits")
+    train = splits.get("train", [])
+    for family in ("choice", "preference", "probability", "abstention"):
+        golds = Counter(
+            row["labels"]["gold"] for row in train if row["family"] == family
+        )
+        if len(golds) < 2:
+            problems.append(f"train/{family} has a constant gold target")
+        elif sum(golds.values()) > 100:
+            imbalance = abs(golds[0] - golds[1]) / sum(golds.values())
+            if imbalance > 0.05:
+                problems.append(f"train/{family} gold imbalance {imbalance:.1%}")
+    return {
+        "straddling_groups": len(straddling),
+        "problems": problems,
+        "ok": not problems,
     }
 
 
@@ -549,9 +591,8 @@ def main() -> None:
 
     rows: list[dict[str, Any]] = []
     for family in wanted:
-        cap = min(args.per_family, args.limit)
         try:
-            built = builders[family](cap)
+            built = builders[family](min(args.per_family, args.limit))
         except Exception as exc:  # pragma: no cover - network dependent
             print(f"[{family}] FAILED: {exc!r}")
             built = []
@@ -559,11 +600,19 @@ def main() -> None:
         rows.extend(built)
 
     splits = assemble(rows)
+    check = integrity(splits)
+    print(f"[integrity] {check}")
+
     os.makedirs(args.out, exist_ok=True)
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    manifest: dict[str, Any] = {"seed": SEED, "splits": {}, "audit": {}}
+    manifest: dict[str, Any] = {
+        "seed": SEED,
+        "splits": {},
+        "audit": {},
+        "integrity": check,
+    }
     for split, members in splits.items():
         path = os.path.join(args.out, f"{split}.parquet")
         pq.write_table(pa.Table.from_pylist(members), path)
@@ -572,7 +621,9 @@ def main() -> None:
         print(f"wrote {path}: {len(members)} rows")
     with open(os.path.join(args.out, "manifest.json"), "w") as handle:
         json.dump(manifest, handle, indent=2)
-    print(json.dumps(manifest, indent=2))
+    print(json.dumps(manifest["splits"], indent=2))
+    if not check["ok"]:
+        print("WARNING: integrity problems:", check["problems"])
 
 
 if __name__ == "__main__":

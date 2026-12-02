@@ -14,7 +14,10 @@ from src.v2.metrics import (
     accuracy,
     auroc,
     average_precision,
+    balanced_accuracy,
     macro_f1,
+    multiclass_brier,
+    multiclass_nll,
     spearman,
 )
 
@@ -34,19 +37,23 @@ def group_by_family(rows: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, 
     return dict(grouped)
 
 
-def to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
-    moved: dict[str, Any] = {}
-    for key, value in batch.items():
-        if torch.is_tensor(value):
-            moved[key] = value.to(device)
-        elif isinstance(value, dict):
-            moved[key] = {
-                inner_key: inner_value.to(device) if torch.is_tensor(inner_value) else inner_value
-                for inner_key, inner_value in value.items()
-            }
-        else:
-            moved[key] = value
-    return moved
+def _nanmean(values: list[float]) -> float:
+    finite = [value for value in values if value == value]  # NaN check
+    return float(sum(finite) / len(finite)) if finite else float("nan")
+
+
+def pairwise_accuracy(scores: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor) -> float:
+    mask = mask.bool()
+    batch, width = scores.shape
+    si = scores.unsqueeze(2).expand(batch, width, width)
+    sj = scores.unsqueeze(1).expand(batch, width, width)
+    ti = targets.unsqueeze(2).expand(batch, width, width)
+    tj = targets.unsqueeze(1).expand(batch, width, width)
+    pair = mask.unsqueeze(2) & mask.unsqueeze(1) & ((ti - tj).abs() > 1e-6)
+    if not pair.any():
+        return 0.0
+    correct = ((si - sj) * torch.sign(ti - tj)) > 0
+    return float(correct[pair].float().mean())
 
 
 @torch.no_grad()
@@ -62,17 +69,15 @@ def family_metrics(
     out: dict[str, float] = {}
     if family in {"choice", "preference", "probability", "abstention"}:
         gold = labels["gold"]
+        safe = logits.float().masked_fill(~torch.isfinite(logits), -1e4)
         out["accuracy"] = accuracy(logits, gold)
-        probs = torch.softmax(logits.float(), dim=-1)
-        out["confidence_mean"] = float(probs.max(dim=-1).values.mean())
-        # Chance-corrected accuracy, so a 4-option family is comparable to a
-        # 2-option family during dev selection.
         valid = torch.isfinite(logits).sum(dim=-1).float()
         chance = (1.0 / valid).mean()
-        correct = (logits.argmax(dim=-1) == gold).float().mean()
-        out["normalized_accuracy"] = float(
-            (correct - chance) / (1.0 - chance)
-        )
+        correct = (safe.argmax(dim=-1) == gold).float().mean()
+        out["normalized_accuracy"] = float((correct - chance) / (1.0 - chance))
+        out["nll"] = multiclass_nll(logits, gold)
+        out["brier"] = multiclass_brier(logits, gold)
+        out["confidence_mean"] = float(confidence.float().mean())
         out["n"] = float(gold.numel())
     elif family == "scoring":
         mask = labels["score_mask"].bool()
@@ -80,48 +85,54 @@ def family_metrics(
         target = labels["scores"][mask]
         out["mae"] = float((predicted - target).abs().mean())
         out["spearman"] = spearman(predicted, target)
+        out["pairwise"] = pairwise_accuracy(scores, labels["scores"], labels["score_mask"])
+        # Chance-correct against the best constant predictor (the row mean).
+        baseline = (target - target.mean()).abs().mean()
+        out["normalized_mae"] = float(1.0 - out["mae"] / baseline) if float(baseline) > 0 else 0.0
         out["n"] = float(mask.sum())
     elif family == "risk":
         target = labels["risk"]
-        probs = torch.sigmoid(binary_logits.float())
-        predictions = (probs >= 0.5).float()
+        probabilities = torch.sigmoid(binary_logits.float())
+        predictions = (probabilities >= 0.5).float()
         out["macro_f1"] = macro_f1(predictions, target)
-        aurocs = [
-            auroc(probs[:, i], target[:, i]) for i in range(target.shape[1])
-        ]
-        out["auroc_macro"] = float(sum(aurocs) / len(aurocs))
+        out["balanced_accuracy"] = balanced_accuracy(predictions, target)
+        out["auroc_macro"] = _nanmean(
+            [auroc(probabilities[:, i], target[:, i]) for i in range(target.shape[1])]
+        )
+        out["ap_macro"] = _nanmean(
+            [average_precision(probabilities[:, i], target[:, i]) for i in range(target.shape[1])]
+        )
         out["n"] = float(target.numel())
-    out["confidence_mean"] = out.get(
-        "confidence_mean", float(confidence.float().mean())
-    )
+        out["n_pos"] = float(target.sum())
+    out["confidence_mean"] = out.get("confidence_mean", float(confidence.float().mean()))
     return out
 
 
 def macro_score(metrics: dict[str, dict[str, float]]) -> float:
-    """A single dev-selection score, chance-corrected per family.
+    """Dev-selection score, chance-corrected per family.
 
-    choice/preference/probability/abstention: accuracy (2-way or 4-way, kept
-    as raw accuracy for selection only); scoring: 1 - MAE; risk: macro F1.
+    * listwise: ``normalized_accuracy`` (0 = chance);
+    * scoring: ``normalized_mae`` (0 = constant predictor);
+    * risk: ``balanced_accuracy`` (0 = never fires).
     """
     values: list[float] = []
     for family, values_for_family in metrics.items():
         if family in {"choice", "preference", "probability", "abstention"}:
             values.append(values_for_family.get("normalized_accuracy", 0.0))
         elif family == "scoring":
-            values.append(max(0.0, 1.0 - values_for_family["mae"]))
+            values.append(values_for_family.get("normalized_mae", 0.0))
         elif family == "risk":
-            values.append(values_for_family.get("macro_f1", 0.0))
+            values.append(values_for_family.get("balanced_accuracy", 0.0))
     return float(sum(values) / len(values)) if values else 0.0
 
 
 def risk_pos_weight(rows: list[dict[str, Any]]) -> torch.Tensor:
-    """Corpus-level positive weights (never per-batch, which v1 did)."""
+    """Corpus-level positive weights (never per-batch)."""
     counts = torch.zeros(len(RISK_CATEGORIES), dtype=torch.float32)
     positives = torch.zeros(len(RISK_CATEGORIES), dtype=torch.float32)
     for row in rows:
-        flags = row["labels"]["risk"]
         counts += 1
-        positives += torch.tensor(flags, dtype=torch.float32)
+        positives += torch.tensor(row["labels"]["risk"], dtype=torch.float32)
     negatives = counts - positives
     weights = negatives / positives.clamp_min(1.0)
     return weights.clamp(0.1, 50.0)

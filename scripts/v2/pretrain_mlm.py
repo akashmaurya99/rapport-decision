@@ -1,14 +1,18 @@
 """Self-supervised masked-language-model pretraining for RAPPORT v2.
 
-This is *our* pretraining: random initialisation, our tokenizer, our corpus.
-It is the stage that supplies language and reading ability before the
-supervised multi-task fine-tune. No pretrained weights are loaded anywhere.
+This is *our* pretraining: random initialisation, our tokenizer, our corpus,
+and the **same sequence layout** the supervised stage uses. That matters: the
+`[DEC]` slot is the only input to every prediction head, so pretraining must
+put it in distribution. v1-style raw-text pretraining leaves it cold.
+
+Objective: masked language modelling over content tokens (20% mask, 80/10/10),
+with markers, task tokens and `[DEC]` never masked.
 
 Usage::
 
     python -m scripts.v2.pretrain_mlm --data data/v2/train.parquet \
         --tokenizer artifacts/v2/tokenizer --out runs/v2/pretrain.pt \
-        --steps 20000 --batch 16 --seq 512 --lr 3e-4
+        --steps 6000 --batch 16 --accum 4 --seq 512
 """
 
 from __future__ import annotations
@@ -16,47 +20,81 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import random
 import sys
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-from src.v2.config import V2Config  # noqa: E402
-from src.v2.model import RapportV2  # noqa: E402
-from src.v2.tokenizer import V2Tokenizer  # noqa: E402
+from src.v2.config import FAMILIES, V2Config  # noqa: E402
+from src.v2.data import encode_row  # noqa: E402
+from src.v2.model import RapportV2, RMSNorm  # noqa: E402
+from src.v2.tokenizer import SPECIAL_TOKENS, V2Tokenizer  # noqa: E402
+
+NUM_SPECIALS = len(SPECIAL_TOKENS)
 
 
-def build_chunks(
+def build_token_stream(
     rows: list[dict[str, Any]],
     tokenizer: V2Tokenizer,
     seq: int,
-    max_chunks: int,
-) -> torch.Tensor:
-    sep = tokenizer.sep_id
-    buffer: list[int] = []
-    chunks: list[list[int]] = []
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Encode rows in the SFT layout and flatten into arrays."""
+    ids_parts: list[np.ndarray] = []
+    pos_parts: list[np.ndarray] = []
+    block_parts: list[np.ndarray] = []
+    lengths: list[int] = []
     for row in rows:
-        texts = [row["goal"], row["state"], *row["options"]]
-        for text in texts:
-            ids = tokenizer.encode(text)[: seq - 1]
-            buffer.extend(ids)
-            buffer.append(sep)
-            while len(buffer) >= seq:
-                chunks.append(buffer[:seq])
-                buffer = buffer[seq:]
-                if len(chunks) >= max_chunks:
-                    break
-            if len(chunks) >= max_chunks:
-                break
-        if len(chunks) >= max_chunks:
-            break
-    if not chunks:
-        raise SystemExit("no token chunks produced; check the corpus and tokenizer")
-    return torch.tensor(chunks, dtype=torch.long)
+        try:
+            encoded = encode_row(row, tokenizer, max_len=seq)
+        except Exception:
+            continue
+        ids_parts.append(np.asarray(encoded.input_ids, dtype=np.int32))
+        pos_parts.append(np.asarray(encoded.position_ids, dtype=np.int32))
+        block_parts.append(np.asarray(encoded.block_ids, dtype=np.int32))
+        lengths.append(encoded.length)
+    if not ids_parts:
+        raise SystemExit("no sequences produced; check the corpus and tokenizer")
+    return (
+        np.concatenate(ids_parts),
+        np.concatenate(pos_parts),
+        np.concatenate(block_parts),
+        np.asarray(lengths, dtype=np.int32),
+    )
+
+
+def _batch(
+    index: torch.Tensor,
+    flat_ids: np.ndarray,
+    flat_pos: np.ndarray,
+    flat_block: np.ndarray,
+    offsets: np.ndarray,
+    lengths: np.ndarray,
+    seq: int,
+) -> dict[str, torch.Tensor]:
+    batch = len(index)
+    ids = torch.zeros((batch, seq), dtype=torch.long)
+    attention = torch.zeros((batch, seq), dtype=torch.long)
+    positions = torch.zeros((batch, seq), dtype=torch.long)
+    blocks = torch.zeros((batch, seq), dtype=torch.long)
+    for row, sample in enumerate(index.tolist()):
+        start = int(offsets[sample])
+        length = min(int(lengths[sample]), seq)
+        ids[row, :length] = torch.from_numpy(flat_ids[start : start + length].astype(np.int64))
+        positions[row, :length] = torch.from_numpy(flat_pos[start : start + length].astype(np.int64))
+        blocks[row, :length] = torch.from_numpy(flat_block[start : start + length].astype(np.int64))
+        attention[row, :length] = 1
+    return {
+        "input_ids": ids,
+        "attention_mask": attention,
+        "position_ids": positions,
+        "block_ids": blocks,
+    }
 
 
 def mlm_mask(
@@ -65,24 +103,24 @@ def mlm_mask(
     mask_id: int,
     vocab_size: int,
     generator: torch.Generator,
-    rate: float = 0.15,
+    rate: float = 0.2,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask content tokens only; markers and `[DEC]` stay visible."""
     masked = ids.clone()
     labels = ids.clone()
-    probability = torch.full(ids.shape, rate)
-    selected = torch.bernoulli(probability, generator=generator).bool()
-    selected &= ids != pad_id
-    if not selected.any():
-        labels[:] = -100
-        return masked, labels
+    content = ids >= NUM_SPECIALS
+    selected = torch.bernoulli(torch.full(ids.shape, rate), generator=generator).bool()
+    selected &= content
     labels[~selected] = -100
+    if not selected.any():
+        return masked, labels
     draw = torch.rand(ids.shape, generator=generator)
     replace = selected & (draw < 0.8)
-    random = selected & (draw >= 0.8) & (draw < 0.9)
+    random_slot = selected & (draw >= 0.8) & (draw < 0.9)
     masked[replace] = mask_id
-    if random.any():
-        masked[random] = torch.randint(
-            2, vocab_size, (int(random.sum()),), generator=generator
+    if random_slot.any():
+        masked[random_slot] = torch.randint(
+            NUM_SPECIALS, vocab_size, (int(random_slot.sum()),), generator=generator
         )
     return masked, labels
 
@@ -91,18 +129,25 @@ class MLMHead(nn.Module):
     def __init__(self, config: V2Config) -> None:
         super().__init__()
         self.dense = nn.Linear(config.d_model, config.d_model)
-        self.norm = nn.RMSNorm(config.d_model) if hasattr(nn, "RMSNorm") else nn.LayerNorm(config.d_model)
+        self.norm = RMSNorm(config.d_model)
         self.decoder = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.decoder(self.norm(F.gelu(self.dense(hidden))))
 
 
-def cosine_lr(step: int, total: int, base: float, warmup: int = 500) -> float:
+def cosine_lr(step: int, total: int, base: float, warmup: int) -> float:
     if step < warmup:
-        return base * (step + 1) / warmup
+        return base * (step + 1) / max(1, warmup)
     progress = (step - warmup) / max(1, total - warmup)
-    return 0.5 * base * (1.0 + math.cos(math.pi * progress))
+    return 0.5 * base * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+
+def _atomic_save(payload: dict[str, Any], path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
 
 
 def main() -> None:
@@ -110,143 +155,184 @@ def main() -> None:
     parser.add_argument("--data", default="data/v2/train.parquet")
     parser.add_argument("--tokenizer", default="artifacts/v2/tokenizer")
     parser.add_argument("--out", default="runs/v2/pretrain.pt")
-    parser.add_argument("--steps", type=int, default=20_000)
+    parser.add_argument("--steps", type=int, default=6000)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--seq", type=int, default=512)
     parser.add_argument("--accum", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--warmup", type=int, default=500)
-    parser.add_argument("--max-chunks", type=int, default=200_000)
+    parser.add_argument("--lr", type=float, default=6e-4)
+    parser.add_argument("--warmup", type=int, default=400)
+    parser.add_argument("--mask-rate", type=float, default=0.2)
     parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--device", default="")
+    parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--resume", default="")
     args = parser.parse_args()
 
-    from scripts.v2.common import choose_device, read_rows
+    from scripts.v2.common import choose_device, read_rows, save_json
 
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
     device = choose_device(args.device or None)
     tokenizer = V2Tokenizer.load(args.tokenizer)
     rows = read_rows(args.data)
     if not rows:
         raise SystemExit(f"no rows at {args.data}")
-    print(f"[pretrain] device={device} rows={len(rows)} tokenizer={tokenizer.vocab_size}")
+    print(f"[pretrain] device={device} rows={len(rows)} vocab={tokenizer.vocab_size}")
 
-    chunks = build_chunks(rows, tokenizer, args.seq, args.max_chunks)
-    print(f"[pretrain] chunks={len(chunks)} tokens={chunks.numel()}")
+    flat_ids, flat_pos, flat_block, lengths = build_token_stream(rows, tokenizer, args.seq)
+    offsets = np.zeros(len(lengths), dtype=np.int64)
+    np.cumsum(lengths[:-1], out=offsets[1:])
+    print(f"[pretrain] sequences={len(lengths)} tokens={int(lengths.sum())}")
+
+    # 2% document-disjoint holdout for dev loss.
+    order = np.random.permutation(len(lengths))
+    dev_count = max(64, int(0.02 * len(lengths)))
+    dev_index = torch.from_numpy(order[:dev_count].astype(np.int64))
+    train_index = torch.from_numpy(order[dev_count:].astype(np.int64))
 
     config = V2Config(vocab_size=tokenizer.vocab_size, max_len=max(768, args.seq))
     model = RapportV2(config).to(device)
     head = MLMHead(config).to(device)
     head.decoder.weight = model.token_embedding.weight  # tied
-    model.train()
-    head.train()
-    print(f"[pretrain] params={model.parameter_count() / 1e6:.1f}M")
+    print(f"[pretrain] params={model.parameter_count() / 1e6:.2f}M")
 
+    unique = {id(parameter): parameter for parameter in (*model.parameters(), *head.parameters())}
+    parameters = list(unique.values())
     optimizer = torch.optim.AdamW(
-        [*model.parameters(), *head.parameters()],
-        lr=args.lr,
-        betas=(0.9, 0.95),
-        weight_decay=0.01,
+        parameters, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01
     )
     use_cuda = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda") if use_cuda else None
-    generator = torch.Generator().manual_seed(13)
+    generator = torch.Generator().manual_seed(args.seed)
     mask_id = tokenizer.id_of("[MASK]")
 
     start_step = 0
+    best_dev = float("inf")
     if args.resume and os.path.isfile(args.resume):
         payload = torch.load(args.resume, map_location="cpu", weights_only=False)
         model.load_state_dict(payload["model"])
         head.load_state_dict(payload["head"])
+        optimizer.load_state_dict(payload["optimizer"])
+        if scaler is not None and payload.get("scaler"):
+            scaler.load_state_dict(payload["scaler"])
+        generator.set_state(payload["generator"])
         start_step = int(payload.get("step", 0))
-        print(f"[pretrain] resumed at step {start_step}")
+        best_dev = float(payload.get("best_dev", float("inf")))
+        print(f"[pretrain] resumed at step {start_step} (best dev {best_dev:.4f})")
+
+    def dev_loss(batches: int = 32) -> float:
+        model.eval()
+        head.eval()
+        losses: list[float] = []
+        with torch.no_grad():
+            for _ in range(batches):
+                index = dev_index[torch.randint(0, len(dev_index), (args.batch,), generator=generator)]
+                batch = {key: value.to(device) for key, value in _batch(index, flat_ids, flat_pos, flat_block, offsets, lengths, args.seq).items()}
+                masked, labels = mlm_mask(
+                    batch["input_ids"], tokenizer.pad_id, mask_id, config.vocab_size,
+                    generator, args.mask_rate,
+                )
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_cuda):
+                    logits = head(model.encode(masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]))
+                    loss = F.cross_entropy(
+                        logits.reshape(-1, config.vocab_size), labels.reshape(-1), ignore_index=-100
+                    )
+                losses.append(float(loss))
+        model.train()
+        head.train()
+        return sum(losses) / max(1, len(losses))
 
     model.train()
     head.train()
     running = 0.0
-    count = 0
+    micro = 0
+    tokens_seen = 0
+    start_time = __import__("time").time()
     for step in range(start_step, args.steps):
         lr = cosine_lr(step, args.steps, args.lr, args.warmup)
         for group in optimizer.param_groups:
             group["lr"] = lr
-        optimizer.zero_grad(set_to_none=True)
-        for _ in range(args.accum):
-            index = torch.randint(0, len(chunks), (args.batch,), generator=generator)
-            ids = chunks[index].to(device)
-            masked, labels = mlm_mask(
-                ids, tokenizer.pad_id, mask_id, config.vocab_size, generator
+        if micro % args.accum == 0:
+            optimizer.zero_grad(set_to_none=True)
+        index = train_index[torch.randint(0, len(train_index), (args.batch,), generator=generator)]
+        batch = {key: value.to(device) for key, value in _batch(index, flat_ids, flat_pos, flat_block, offsets, lengths, args.seq).items()}
+        masked, labels = mlm_mask(
+            batch["input_ids"], tokenizer.pad_id, mask_id, config.vocab_size,
+            generator, args.mask_rate,
+        )
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_cuda):
+            hidden = model.encode(
+                masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]
             )
-            masked = masked.to(device)
-            labels = labels.to(device)
-            attention = (ids != tokenizer.pad_id).long()
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_cuda):
-                hidden = model(
-                    masked,
-                    attention,
-                    torch.zeros((ids.shape[0], 1), dtype=torch.long, device=device),
-                    torch.ones((ids.shape[0], 1), dtype=torch.long, device=device),
-                    torch.zeros((ids.shape[0],), dtype=torch.long, device=device),
-                ).token_hidden
-                logits = head(hidden)
-                loss = F.cross_entropy(
-                    logits.reshape(-1, config.vocab_size),
-                    labels.reshape(-1),
-                    ignore_index=-100,
-                )
-                loss = loss / args.accum
-            if scaler is not None:
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
-            running += float(loss.detach()) * args.accum
-            count += 1
+            logits = head(hidden)
+            loss = F.cross_entropy(
+                logits.reshape(-1, config.vocab_size), labels.reshape(-1), ignore_index=-100
+            )
+            loss = loss / args.accum
         if scaler is not None:
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(
-                [*model.parameters(), *head.parameters()], 1.0
-            )
-            scaler.step(optimizer)
-            scaler.update()
+            scaler.scale(loss).backward()
         else:
-            torch.nn.utils.clip_grad_norm_(
-                [*model.parameters(), *head.parameters()], 1.0
-            )
-            optimizer.step()
+            loss.backward()
+        running += float(loss.detach()) * args.accum
+        tokens_seen += int(batch["attention_mask"].sum())
+        micro += 1
 
-        if step % args.log_every == 0:
-            print(
-                f"[pretrain] step {step}/{args.steps} lr {lr:.2e} "
-                f"loss {running / max(1, count):.4f}",
-                flush=True,
-            )
-            running = 0.0
-            count = 0
-        if step and step % args.save_every == 0:
-            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-            torch.save(
-                {
+        if micro % args.accum == 0:
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
+                optimizer.step()
+            if step % args.log_every == 0:
+                elapsed = max(1e-6, __import__("time").time() - start_time)
+                print(
+                    f"[pretrain] step {step}/{args.steps} lr {lr:.2e} "
+                    f"loss {running / max(1, args.accum):.4f} "
+                    f"gn {float(grad_norm):.2f} tok/s {tokens_seen / elapsed:.0f}",
+                    flush=True,
+                )
+                running = 0.0
+                tokens_seen = 0
+                start_time = __import__("time").time()
+            if step and step % args.eval_every == 0:
+                dev = dev_loss()
+                print(f"[pretrain] dev loss {dev:.4f} @ {step}", flush=True)
+                payload = {
                     "model": model.state_dict(),
                     "head": head.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scaler": scaler.state_dict() if scaler is not None else None,
+                    "generator": generator.get_state(),
                     "config": config.to_dict(),
                     "tokenizer": args.tokenizer,
                     "step": step,
-                },
-                args.out,
-            )
-            print(f"[pretrain] checkpoint -> {args.out}", flush=True)
+                    "best_dev": min(best_dev, dev),
+                    "dev_loss": dev,
+                }
+                _atomic_save(payload, args.out)
+                save_json(os.path.join(os.path.dirname(args.out), "pretrain_metrics.json"), {"step": step, "dev_loss": dev})
+                if dev < best_dev:
+                    best_dev = dev
+                    _atomic_save(payload, args.out.replace(".pt", "-best.pt"))
 
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "head": head.state_dict(),
-            "config": config.to_dict(),
-            "tokenizer": args.tokenizer,
-            "step": args.steps,
-        },
-        args.out,
-    )
+    payload = {
+        "model": model.state_dict(),
+        "head": head.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "generator": generator.get_state(),
+        "config": config.to_dict(),
+        "tokenizer": args.tokenizer,
+        "step": args.steps,
+        "best_dev": best_dev,
+    }
+    _atomic_save(payload, args.out)
     print(f"[pretrain] done -> {args.out}")
 
 

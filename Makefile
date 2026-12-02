@@ -5,7 +5,7 @@ TOKENIZER ?= artifacts/v2/tokenizer
 RUNS ?= runs/v2
 PER_FAMILY ?= 40000
 VOCAB ?= 16384
-STEPS ?= 20000
+STEPS ?= 6000
 EPOCHS ?= 3
 
 .PHONY: help install test corpus tokenizer pretrain train eval export all clean

@@ -2,21 +2,28 @@
 
 A request is a `(family, goal, state, options)` quadruple. The predictor runs
 one bidirectional pass, reads the decision slot after each option, and returns
-listwise probabilities, per-option scores, per-slot binary decisions and a
-calibrated confidence. No text is generated.
+listwise probabilities, per-option scores, per-slot binary decisions, risk
+flags (at the calibrated thresholds), an abstention decision, and a calibrated
+confidence. No text is generated.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
 import torch
 
-from .config import FAMILIES, FAMILY_TO_ID, RISK_CATEGORIES, V2Config
+from .config import (
+    FAMILIES,
+    FAMILY_TO_ID,
+    RISK_CATEGORIES,
+    SCHEMA_VERSION,
+    V2Config,
+)
 from .data import encode_decision
 from .tokenizer import V2Tokenizer
 
@@ -35,6 +42,12 @@ class DecisionRequest:
             raise ValueError(f"unknown family {self.family!r}")
         if len(self.options) < 2:
             raise ValueError("a decision needs at least two options")
+        if len(set(self.options)) != len(self.options):
+            raise ValueError("option texts must be unique")
+        if self.family == "risk" and tuple(self.options) != RISK_CATEGORIES:
+            raise ValueError(
+                "risk options must be the declared risk categories in order"
+            )
 
 
 @dataclass(frozen=True)
@@ -43,9 +56,12 @@ class DecisionResult:
     probabilities: tuple[float, ...]
     scores: tuple[float, ...]
     binary: tuple[float, ...]
+    risk_flags: tuple[bool, ...]
     confidence: float
     chosen_index: int | None
-    truncated: bool
+    abstained: bool
+    thresholds_used: dict[str, float] = field(default_factory=dict)
+    truncated: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -53,16 +69,19 @@ class DecisionResult:
             "probabilities": list(self.probabilities),
             "scores": list(self.scores),
             "binary": list(self.binary),
+            "risk_flags": list(self.risk_flags),
             "confidence": self.confidence,
             "chosen_index": self.chosen_index,
+            "abstained": self.abstained,
+            "thresholds_used": self.thresholds_used,
             "truncated": self.truncated,
         }
 
 
 @dataclass(frozen=True)
 class Calibration:
-    temperatures: dict[str, float]
-    risk_thresholds: dict[str, float]
+    temperatures: dict[str, float] = field(default_factory=dict)
+    risk_thresholds: dict[str, float] = field(default_factory=dict)
     abstention_threshold: float | None = None
 
     @classmethod
@@ -104,10 +123,21 @@ class Predictor:
         from .model import RapportV2
 
         path = Path(directory)
-        config = V2Config.from_dict(json.loads((path / "config.json").read_text()))
+        payload = json.loads((path / "config.json").read_text())
+        if int(payload.get("schema_version", -1)) != SCHEMA_VERSION:
+            raise ValueError(
+                f"bundle schema {payload.get('schema_version')} != {SCHEMA_VERSION}"
+            )
+        if tuple(payload.get("families", [])) != FAMILIES:
+            raise ValueError("bundle family order does not match this code")
+        if tuple(payload.get("risk_categories", [])) != RISK_CATEGORIES:
+            raise ValueError("bundle risk taxonomy does not match this code")
+        config = V2Config.from_dict(payload)
         model = RapportV2(config)
         model.load_state_dict(load_file(path / "model.safetensors"))
         tokenizer = V2Tokenizer.load(path)
+        if tokenizer.vocab_size != config.vocab_size:
+            raise ValueError("tokenizer vocab does not match model config")
         calibration = None
         if (path / "calibration.json").is_file():
             calibration = Calibration.load(path / "calibration.json")
@@ -118,7 +148,11 @@ class Predictor:
 
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
-        save_file(self.model.state_dict(), str(path / "model.safetensors"))
+        state = {
+            name: tensor.detach().cpu().contiguous()
+            for name, tensor in self.model.state_dict().items()
+        }
+        save_file(state, str(path / "model.safetensors"))
         (path / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2))
         self.tokenizer.save(path)
         if self.calibration is not None:
@@ -155,47 +189,115 @@ class Predictor:
         ]
         width = max(item.length for item in encoded)
         max_options = max(item.n_options for item in encoded)
-        ids = torch.zeros((len(encoded), width), dtype=torch.long)
-        attention = torch.zeros((len(encoded), width), dtype=torch.long)
-        dec = torch.zeros((len(encoded), max_options), dtype=torch.long)
-        mask = torch.zeros((len(encoded), max_options), dtype=torch.long)
+        batch = len(encoded)
+        ids = torch.zeros((batch, width), dtype=torch.long)
+        attention = torch.zeros((batch, width), dtype=torch.long)
+        positions = torch.zeros((batch, width), dtype=torch.long)
+        blocks = torch.zeros((batch, width), dtype=torch.long)
+        dec = torch.zeros((batch, max_options), dtype=torch.long)
+        mask = torch.zeros((batch, max_options), dtype=torch.long)
         for index, item in enumerate(encoded):
             ids[index, : item.length] = torch.tensor(item.input_ids)
             attention[index, : item.length] = 1
+            positions[index, : item.length] = torch.tensor(item.position_ids)
+            blocks[index, : item.length] = torch.tensor(item.block_ids)
             count = len(item.dec_positions)
             dec[index, :count] = torch.tensor(item.dec_positions)
             mask[index, :count] = 1
         ids, attention = ids.to(self.device), attention.to(self.device)
+        positions, blocks = positions.to(self.device), blocks.to(self.device)
         dec, mask = dec.to(self.device), mask.to(self.device)
         family_ids = torch.full(
-            (len(encoded),), FAMILY_TO_ID[family], dtype=torch.long, device=self.device
+            (batch,), FAMILY_TO_ID[family], dtype=torch.long, device=self.device
         )
-        output = self.model(ids, attention, dec, mask, family_ids)
-        logits = output.choice_logits.float()
+        output = self.model(
+            ids, attention, dec, mask, family_ids, positions, blocks
+        )
+
         temperature = 1.0
         if self.calibration and family in self.calibration.temperatures:
             temperature = self.calibration.temperatures[family]
-        probabilities = torch.softmax(logits / temperature, dim=-1).cpu()
+        safe_logits = output.choice_logits.float().masked_fill(
+            ~torch.isfinite(output.choice_logits), -1e4
+        )
+        probabilities = torch.softmax(safe_logits / temperature, dim=-1).cpu()
         scores = output.scores.float().cpu()
-        binary = torch.sigmoid(output.binary_logits.float()).cpu()
-        confidence = output.confidence.float().cpu()
+        risk_temperature = 1.0
+        if self.calibration and family == "risk":
+            risk_temperature = self.calibration.temperatures.get("risk", 1.0)
+        binary = torch.sigmoid(output.binary_logits.float() / risk_temperature).cpu()
 
         results: list[DecisionResult] = []
-        for index, (request, item) in enumerate(zip(requests, encoded)):
+        for index, item in enumerate(encoded):
             count = len(item.dec_positions)
-            probs = probabilities[index, :count].tolist()
-            chosen = int(torch.tensor(probs).argmax()) if family in LISTWISE else None
-            results.append(
-                DecisionResult(
-                    family=family,
-                    probabilities=tuple(probs),
-                    scores=tuple(scores[index, :count].tolist()),
-                    binary=tuple(binary[index, :count].tolist()),
-                    confidence=float(confidence[index]),
-                    chosen_index=chosen,
-                    truncated=item.truncated,
+            if family in LISTWISE:
+                probs = probabilities[index, :count].tolist()
+                chosen = int(torch.tensor(probs).argmax()) if probs else None
+                confidence = max(probs) if probs else 0.0
+                thresholds: dict[str, float] = {"temperature": temperature}
+                threshold = (
+                    self.calibration.abstention_threshold
+                    if self.calibration is not None
+                    else None
                 )
-            )
+                abstained = bool(threshold is not None and confidence < threshold)
+                if threshold is not None:
+                    thresholds["abstention"] = float(threshold)
+                results.append(
+                    DecisionResult(
+                        family=family,
+                        probabilities=tuple(probs),
+                        scores=(),
+                        binary=(),
+                        risk_flags=(),
+                        confidence=float(confidence),
+                        chosen_index=chosen,
+                        abstained=abstained,
+                        thresholds_used=thresholds,
+                        truncated=item.truncated,
+                    )
+                )
+            elif family == "scoring":
+                values = scores[index, :count].tolist()
+                results.append(
+                    DecisionResult(
+                        family=family,
+                        probabilities=(),
+                        scores=tuple(values),
+                        binary=(),
+                        risk_flags=(),
+                        confidence=float(max(values)) if values else 0.0,
+                        chosen_index=int(torch.tensor(values).argmax()) if values else None,
+                        abstained=False,
+                        thresholds_used={},
+                        truncated=item.truncated,
+                    )
+                )
+            else:  # risk
+                values = binary[index, :count].tolist()
+                thresholds = dict(
+                    self.calibration.risk_thresholds if self.calibration else {}
+                )
+                flags = tuple(
+                    value >= thresholds.get(name, 1.0)
+                    if name in thresholds
+                    else value >= 0.5
+                    for name, value in zip(RISK_CATEGORIES, values)
+                )
+                results.append(
+                    DecisionResult(
+                        family=family,
+                        probabilities=(),
+                        scores=(),
+                        binary=tuple(values),
+                        risk_flags=flags,
+                        confidence=float(max(values)) if values else 0.0,
+                        chosen_index=None,
+                        abstained=False,
+                        thresholds_used=thresholds,
+                        truncated=item.truncated,
+                    )
+                )
         return results
 
     def predict(self, request: DecisionRequest) -> DecisionResult:

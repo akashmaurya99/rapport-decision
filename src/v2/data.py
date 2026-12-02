@@ -5,7 +5,7 @@ A corpus row is a plain mapping (parquet-friendly)::
     {
       "id": str, "family": str, "goal": str, "state": str,
       "options": [str, ...], "labels": {...}, "source": str,
-      "license": str, "group": str, "split": "train"|"dev"|"test"|"ood"
+      "license": str, "group": str, "split": str
     }
 
 Family label contracts (validated, never invented):
@@ -20,6 +20,7 @@ Family label contracts (validated, never invented):
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -29,13 +30,13 @@ from .tokenizer import V2Tokenizer
 LISTWISE_FAMILIES = frozenset({"choice", "preference", "probability", "abstention"})
 
 
+class CorpusRowError(ValueError):
+    """Raised when a corpus row violates the v2 label contract."""
+
+
 # ---------------------------------------------------------------------------
 # Row validation
 # ---------------------------------------------------------------------------
-
-
-class CorpusRowError(ValueError):
-    """Raised when a corpus row violates the v2 label contract."""
 
 
 def _option_texts(options: Sequence[Any]) -> list[str]:
@@ -101,9 +102,11 @@ def validate_corpus_row(row: Mapping[str, Any]) -> None:
 @dataclass(frozen=True)
 class EncodedRow:
     input_ids: tuple[int, ...]
+    position_ids: tuple[int, ...]
+    block_ids: tuple[int, ...]
     dec_positions: tuple[int, ...]
     option_mask: tuple[int, ...]
-    family_id: int
+    family: str
     n_options: int
     truncated: bool
 
@@ -111,13 +114,16 @@ class EncodedRow:
     def length(self) -> int:
         return len(self.input_ids)
 
+    @property
+    def family_id(self) -> int:
+        return FAMILY_TO_ID[self.family]
+
 
 def _head_tail(ids: Sequence[int], budget: int, tail_fraction: float = 0.4) -> list[int]:
     """Keep the head and the tail of a sequence.
 
-    The tail of a passage usually holds the question, which is exactly what the
-    v1 pipeline destroyed by clipping from the end. Head+tail is the documented
-    fix (Sun et al. 2019).
+    The tail of a passage/response usually holds the question or the decisive
+    conclusion; v1 truncated those away.
     """
     if budget <= 0:
         return []
@@ -129,8 +135,7 @@ def _head_tail(ids: Sequence[int], budget: int, tail_fraction: float = 0.4) -> l
 
 
 def _allocate(lengths: Sequence[int], capacity: int) -> list[int]:
-    """Water-filling allocation: every item gets its length, capped by an even
-    share, with leftover redistributed to items that still need more."""
+    """Water-filling allocation, never exceeding ``capacity`` in total."""
     count = len(lengths)
     if count == 0:
         return []
@@ -162,16 +167,14 @@ def encode_decision(
     tokenizer: V2Tokenizer,
     max_len: int = 768,
 ) -> EncodedRow:
-    """Encode a request without requiring training labels.
-
-    Used by inference. Validates only what the encoder itself needs; the
-    training path goes through :func:`encode_row` and its label contract.
-    """
+    """Encode a request without requiring training labels (inference path)."""
     if family not in FAMILY_TO_ID:
         raise CorpusRowError(f"unknown family {family!r}")
     texts = _option_texts(options)
     if not 2 <= len(texts) <= 8:
         raise CorpusRowError(f"{family} needs 2..8 options, got {len(texts)}")
+    if len(set(texts)) != len(texts):
+        raise CorpusRowError("option texts must be unique")
     if not isinstance(goal, str) or not goal.strip():
         raise CorpusRowError("goal must be a non-empty string")
     if not isinstance(state, str) or not state.strip():
@@ -184,16 +187,15 @@ def encode_row(
     tokenizer: V2Tokenizer,
     max_len: int = 768,
 ) -> EncodedRow:
-    """Encode one validated row into the v2 joint sequence.
+    """Encode one validated training row into the v2 joint sequence.
 
     Layout::
 
         [CLS] <task:family> [GOAL] goal [STATE] state [SEP]
               [OPT] option_1 [DEC] [OPT] option_2 [DEC] ...
 
-    The decision slot comes *after* the option text, so its hidden state has
-    actually read the option. The whole pass is bidirectional, so each slot
-    also sees the other options (listwise context).
+    The decision slot comes *after* the option text, and every option span
+    shares the same logical positions (no order bias).
     """
     validate_corpus_row(row)
     return _encode_core(
@@ -230,14 +232,21 @@ def _encode_core(
     goal_take = min(len(goal_ids), max(8, min(64, available // 6)))
     remaining = available - goal_take
 
-    # Reserve a floor for every option before giving the rest to the state.
+    # Two-pass allocation: give the options what they need first, then the
+    # state gets the remainder. v1 reserved a fixed 55% for the state *before*
+    # looking at option lengths, which wasted ~400 tokens on a 32-token option
+    # block and truncated 38% of choice passages.
+    option_needs = [len(ids) for ids in option_ids]
     option_floor = 8 * n_options
-    state_cap = max(0, remaining - option_floor)
-    state_take = min(len(state_ids), int(remaining * 0.55), state_cap)
+    option_budget = min(
+        sum(option_needs),
+        max(option_floor, int(remaining * 0.65)),
+        remaining,
+    )
+    shares = _allocate(option_needs, option_budget)
+    state_take = max(0, remaining - sum(shares))
+    state_take = min(len(state_ids), state_take)
     state_kept = _head_tail(state_ids, state_take) if state_take else []
-
-    option_pool = remaining - len(state_kept)
-    shares = _allocate([len(ids) for ids in option_ids], option_pool)
 
     truncated = (
         goal_take < len(goal_ids)
@@ -254,25 +263,36 @@ def _encode_core(
         *state_kept,
         tokenizer.sep_id,
     ]
+    header_len = len(ids)
+    position_ids: list[int] = list(range(header_len))
+    block_ids: list[int] = [0] * header_len
     dec_positions: list[int] = []
-    for option, take in zip(option_ids, shares):
-        ids.append(tokenizer.opt_id)
-        ids.extend(option[:take])
-        dec_positions.append(len(ids))
-        ids.append(tokenizer.dec_id)
+
+    for index, (option, take) in enumerate(zip(option_ids, shares)):
+        span = [tokenizer.opt_id, *_head_tail(option, take), tokenizer.dec_id]
+        block = index + 1
+        ids.extend(span)
+        # All option spans share logical positions: option order is not signal.
+        position_ids.extend(range(header_len, header_len + len(span)))
+        block_ids.extend([block] * len(span))
+        dec_positions.append(len(ids) - 1)
 
     if len(ids) > max_len:  # absolute guarantee
         overflow = len(ids) - max_len
         ids = ids[: max_len - 1] + [tokenizer.sep_id]
+        position_ids = position_ids[: max_len - 1] + [max_len - 1]
+        block_ids = block_ids[: max_len - 1] + [0]
         dec_positions = [p for p in dec_positions if p < len(ids)]
         truncated = True
 
     active = len(dec_positions)
     return EncodedRow(
         input_ids=tuple(ids),
+        position_ids=tuple(position_ids),
+        block_ids=tuple(block_ids),
         dec_positions=tuple(dec_positions),
         option_mask=tuple([1] * active + [0] * (n_options - active)),
-        family_id=FAMILY_TO_ID[family],
+        family=family,
         n_options=n_options,
         truncated=truncated,
     )
@@ -283,17 +303,59 @@ def _encode_core(
 # ---------------------------------------------------------------------------
 
 
+def _pad(encoded: Sequence[EncodedRow], family: str) -> dict[str, Any]:
+    import torch
+
+    batch = len(encoded)
+    width = max(item.length for item in encoded)
+    max_options = max(item.n_options for item in encoded)
+
+    ids = torch.zeros((batch, width), dtype=torch.long)
+    attention = torch.zeros((batch, width), dtype=torch.long)
+    positions = torch.zeros((batch, width), dtype=torch.long)
+    blocks = torch.zeros((batch, width), dtype=torch.long)
+    dec_positions = torch.zeros((batch, max_options), dtype=torch.long)
+    option_mask = torch.zeros((batch, max_options), dtype=torch.long)
+
+    for index, item in enumerate(encoded):
+        ids[index, : item.length] = torch.tensor(item.input_ids, dtype=torch.long)
+        attention[index, : item.length] = 1
+        positions[index, : item.length] = torch.tensor(item.position_ids, dtype=torch.long)
+        blocks[index, : item.length] = torch.tensor(item.block_ids, dtype=torch.long)
+        count = len(item.dec_positions)
+        if count:
+            dec_positions[index, :count] = torch.tensor(item.dec_positions, dtype=torch.long)
+            option_mask[index, :count] = 1
+
+    return {
+        "input_ids": ids,
+        "attention_mask": attention,
+        "position_ids": positions,
+        "block_ids": blocks,
+        "dec_positions": dec_positions,
+        "option_mask": option_mask,
+        "family_ids": torch.tensor([FAMILY_TO_ID[family]] * batch, dtype=torch.long),
+        "family": family,
+        "truncated": [item.truncated for item in encoded],
+    }
+
+
+def collate_encoded(encoded: Sequence[EncodedRow]) -> dict[str, Any]:
+    """Pad already-encoded rows (used by MLM pretraining)."""
+    if not encoded:
+        raise ValueError("cannot collate an empty batch")
+    families = {item.family for item in encoded}
+    if len(families) != 1:
+        raise ValueError("collate_encoded expects one family per batch")
+    return _pad(encoded, families.pop())
+
+
 def collate(
     rows: Sequence[Mapping[str, Any]],
     tokenizer: V2Tokenizer,
     max_len: int = 768,
 ) -> dict[str, Any]:
-    """Collate one same-family batch into padded tensors.
-
-    Returns ``input_ids``, ``attention_mask``, ``dec_positions``,
-    ``option_mask``, ``family_ids``, ``family`` and a ``labels`` dict whose
-    keys depend on the family.
-    """
+    """Collate one same-family training batch into padded tensors."""
     import torch
 
     if not rows:
@@ -302,24 +364,7 @@ def collate(
     if len(families) != 1:
         raise ValueError(f"collate expects one family per batch, got {sorted(families)}")
     family = families.pop()
-
-    encoded = [encode_row(row, tokenizer, max_len) for row in rows]
-    batch = len(encoded)
-    width = max(item.length for item in encoded)
-    max_options = max(item.n_options for item in encoded)
-
-    ids = torch.zeros((batch, width), dtype=torch.long)
-    attention = torch.zeros((batch, width), dtype=torch.long)
-    dec_positions = torch.zeros((batch, max_options), dtype=torch.long)
-    option_mask = torch.zeros((batch, max_options), dtype=torch.long)
-
-    for index, item in enumerate(encoded):
-        ids[index, : item.length] = torch.tensor(item.input_ids, dtype=torch.long)
-        attention[index, : item.length] = 1
-        count = len(item.dec_positions)
-        if count:
-            dec_positions[index, :count] = torch.tensor(item.dec_positions, dtype=torch.long)
-            option_mask[index, :count] = 1
+    batch = _pad([encode_row(row, tokenizer, max_len) for row in rows], family)
 
     labels: dict[str, Any] = {}
     if family in LISTWISE_FAMILIES:
@@ -327,8 +372,9 @@ def collate(
             [int(row["labels"]["gold"]) for row in rows], dtype=torch.long
         )
     elif family == "scoring":
-        scores = torch.zeros((batch, max_options))
-        mask = torch.zeros((batch, max_options))
+        width = batch["option_mask"].shape[1]
+        scores = torch.zeros((len(rows), width))
+        mask = torch.zeros((len(rows), width))
         for index, row in enumerate(rows):
             values = [float(v) for v in row["labels"]["scores"]]
             scores[index, : len(values)] = torch.tensor(values)
@@ -336,25 +382,18 @@ def collate(
         labels["scores"] = scores
         labels["score_mask"] = mask
     elif family == "risk":
-        binary = torch.zeros((batch, max_options))
+        width = batch["option_mask"].shape[1]
+        binary = torch.zeros((len(rows), width))
         for index, row in enumerate(rows):
             values = [float(v) for v in row["labels"]["risk"]]
             binary[index, : len(values)] = torch.tensor(values)
         labels["risk"] = binary
-    else:  # pragma: no cover - validate_corpus_row already rejected this
+        labels["risk_mask"] = torch.ones_like(binary)
+    else:  # pragma: no cover
         raise ValueError(f"unsupported family {family!r}")
 
-    return {
-        "input_ids": ids,
-        "attention_mask": attention,
-        "dec_positions": dec_positions,
-        "option_mask": option_mask,
-        "family_ids": torch.tensor(
-            [FAMILY_TO_ID[family]] * batch, dtype=torch.long
-        ),
-        "family": family,
-        "labels": labels,
-    }
+    batch["labels"] = labels
+    return batch
 
 
 # ---------------------------------------------------------------------------
@@ -365,9 +404,8 @@ def collate(
 class FamilyBatcher:
     """Deterministic per-family batch iterator (one family per batch).
 
-    One epoch is one pass over each family, multiplied by ``weights``. The
-    family order is shuffled per epoch with a seeded RNG, so the optimizer does
-    not see a fixed short→long curriculum (a documented v1 defect).
+    One epoch is one pass over each family, scaled by ``weights``. A zero
+    weight means the family is not sampled at all.
     """
 
     def __init__(
@@ -384,13 +422,13 @@ class FamilyBatcher:
         self.batch_size = int(batch_size)
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1")
-        self._rng = __import__("random").Random(seed)
+        self._rng = random.Random(seed)
         self._epoch = 0
         self._weights = {
             family: max(0.0, float((weights or {}).get(family, 1.0)))
             for family in self._rows
         }
-        if sum(self._weights.values()) <= 0:
+        if not any(weight > 0 for weight in self._weights.values()):
             raise ValueError("family weights must not all be zero")
         self._orders: dict[str, list[int]] = {}
         self._cursors: dict[str, int] = {}
@@ -417,17 +455,23 @@ class FamilyBatcher:
             self._cursors[family] = cursor + 1
         return out
 
-    def _plan(self) -> list[str]:
-        schedule: list[str] = []
+    def _counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
         for family, rows in self._rows.items():
+            weight = self._weights[family]
+            if weight <= 0:
+                continue
             natural = max(1, math.ceil(len(rows) / self.batch_size))
-            scaled = max(1, round(natural * self._weights[family]))
-            schedule.extend([family] * scaled)
+            counts[family] = max(1, round(natural * weight))
+        return counts
+
+    def _plan(self) -> list[str]:
+        schedule = [family for family, count in self._counts().items() for _ in range(count)]
         self._rng.shuffle(schedule)
         return schedule
 
     def steps_per_epoch(self) -> int:
-        return len(self._plan())
+        return sum(self._counts().values())
 
     def epoch(self) -> Iterable[dict[str, Any]]:
         for family in self._plan():

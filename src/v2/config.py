@@ -52,13 +52,14 @@ class V2Config:
     d_model: int = 512
     n_layers: int = 12
     n_heads: int = 8
+    n_fusion_heads: int = 4
     ffn_hidden: int = 1_408
     max_len: int = 768
     dropout: float = 0.1
     num_families: int = len(FAMILIES)
     num_risk: int = len(RISK_CATEGORIES)
+    score_levels: int = 5
     pad_id: int = 0
-    tie_embeddings: bool = False
     init_std: float = 0.02
 
     def __post_init__(self) -> None:
@@ -67,10 +68,12 @@ class V2Config:
             "d_model": (self.d_model, 32, 4096),
             "n_layers": (self.n_layers, 1, 128),
             "n_heads": (self.n_heads, 1, 128),
+            "n_fusion_heads": (self.n_fusion_heads, 1, 64),
             "ffn_hidden": (self.ffn_hidden, 32, 16384),
             "max_len": (self.max_len, 32, 32768),
             "num_families": (self.num_families, 1, 64),
             "num_risk": (self.num_risk, 1, 256),
+            "score_levels": (self.score_levels, 2, 32),
         }
         for name, (value, low, high) in checks.items():
             if not isinstance(value, int) or isinstance(value, bool):
@@ -80,6 +83,11 @@ class V2Config:
         if self.d_model % self.n_heads:
             raise ValueError(
                 f"d_model={self.d_model} is not divisible by n_heads={self.n_heads}"
+            )
+        if self.d_model % self.n_fusion_heads:
+            raise ValueError(
+                f"d_model={self.d_model} is not divisible by "
+                f"n_fusion_heads={self.n_fusion_heads}"
             )
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
@@ -97,8 +105,11 @@ class V2Config:
         block = attn + ffn + norm
         family = self.num_families * self.d_model
         heads = 3 * self.d_model + self.d_model * self.d_model * 2
-        confidence = (self.d_model * 2 + 4) * self.d_model + self.d_model
-        return emb + self.n_layers * block + family + heads + confidence
+        fusion = (
+            4 * self.d_model * self.d_model
+            + 2 * self.d_model * (2 * self.d_model)
+        )
+        return emb + self.n_layers * block + family + heads + fusion
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)

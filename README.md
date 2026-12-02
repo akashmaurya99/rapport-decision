@@ -26,11 +26,14 @@ verified root-cause table for why v1 failed.
 
 - **One bidirectional pass.** The `[DEC]` decision slot comes **after** each
   option, so its hidden state has actually read the option (Laya pattern).
-- 12 pre-RMSNorm blocks, d=512, 8 heads, SwiGLU 1408, RoPE, **~48M params**.
-- Typed heads on `[DEC]`: listwise logit, score, binary logit.
-- Typed head on `[CLS]`: confidence.
-- Risk is eight declared category names scored as independent slots — no
-  hashed category table.
+- 12 pre-RMSNorm blocks, d=512, 8 heads, SwiGLU 1408, RoPE, QK-norm,
+  **~49.6M params**. Option spans are **block-isolated** and share logical
+  positions, so option order is not signal; a zero-initialised fusion layer
+  restores the listwise comparison.
+- Typed heads on `[DEC]`: listwise logit, CORAL ordinal score, binary logit.
+- Risk is eight declared category names scored as independent slots with an
+  asymmetric loss — no hashed category table.
+- Confidence is the calibrated max option probability.
 
 ## Quickstart
 
@@ -39,6 +42,7 @@ python -m pip install -e .[dev]
 
 # 1. Corpus (permissive sources only; see the table below)
 python -m scripts.v2.build_corpus --out data/v2 --per-family 40000
+# emits train/dev/calib/test/ood.parquet + manifest.json
 
 # 2. Own tokenizer (byte-level BPE, 16k)
 python -m scripts.v2.train_tokenizer \
@@ -94,12 +98,15 @@ docs/              architecture and root-cause analysis
 
 ## Status (honest)
 
-The v2 pipeline is **implemented and smoke-tested end to end** on CPU
-(tokenizer → MLM → SFT → calibrated evaluation), and the corrected corpus has
-been built: **202,533 rows** (train 161,538 / dev 20,470 / test 20,525) across
-all six families, with balanced labels (abstention 15,980/15,841; choice gold
-uniform; preference 16,080/15,825). The GPU training run is the next step, so
-this repository still makes **no accuracy claim**. The
+The v2 pipeline is **implemented, audited and smoke-tested end to end** on CPU
+(tokenizer → MLM → SFT → calibrated evaluation). The corrected corpus is
+**206,461 rows**: train 144,397 / dev 20,726 / calib 20,531 / test 16,790 /
+OOD 4,017. Labels are balanced (choice gold uniform, preference 14,111/13,884,
+probability 11,979/11,919, abstention 13,981/14,017), every risk category has
+positives, **0** document groups straddle splits, and **0** test passages
+overlap train (the v1 leak was 88.7% on choice and 99.2% on abstention). The
+GPU training run is the next step, so this repository still makes **no
+accuracy claim**. The
 previous "0.788 accuracy" belonged to v1 and was an artifact of a data bug
 (gold always in option slot 0); it has been removed with the v1 code.
 

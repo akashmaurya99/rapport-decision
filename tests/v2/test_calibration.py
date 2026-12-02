@@ -14,10 +14,10 @@ from src.v2.config import RISK_CATEGORIES
 
 
 def test_temperature_is_positive_and_softens_overconfidence():
-    logits = torch.tensor([[8.0, 0.0]] * 20)
+    logits = torch.tensor([[8.0, 0.0]] * 60)
     # Half the labels disagree with the very confident prediction, so NLL is
     # minimized by softening (T > 1).
-    gold = torch.tensor([0, 1] * 10)
+    gold = torch.tensor([0, 1] * 30)
     temperature = fit_temperature(logits, gold)
     assert temperature > 1.0
     softened = apply_temperature(logits, temperature)
@@ -28,6 +28,13 @@ def test_binary_temperature_is_positive():
     logits = torch.tensor([5.0] * 20 + [-5.0] * 20)
     targets = torch.tensor([1.0] * 20 + [0.0] * 20)
     assert fit_binary_temperature(logits, targets) > 0
+
+
+def test_risk_thresholds_fail_closed_without_dev_evidence():
+    probabilities = torch.full((50, len(RISK_CATEGORIES)), 0.9)
+    targets = torch.zeros((50, len(RISK_CATEGORIES)))
+    thresholds = fit_risk_thresholds(probabilities, targets, max_fpr=0.05)
+    assert all(value > 1.0 for value in thresholds.values())
 
 
 def test_risk_thresholds_respect_the_fpr_budget():
@@ -57,7 +64,9 @@ def test_risk_thresholds_respect_the_fpr_budget():
     padded_targets = torch.zeros_like(padded)
     padded_targets[:, 0] = targets[:, 0]
     padded_targets[:, 1] = targets[:, 1]
-    thresholds = fit_risk_thresholds(padded, padded_targets, max_fpr=0.0)
+    thresholds = fit_risk_thresholds(
+        padded, padded_targets, max_fpr=0.0, min_positives=1, min_negatives=1
+    )
     assert set(thresholds) == set(RISK_CATEGORIES)
     fired = padded[:, 0] >= thresholds[RISK_CATEGORIES[0]]
     assert int((fired & (padded_targets[:, 0] == 0)).sum()) == 0

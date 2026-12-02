@@ -1,9 +1,8 @@
 """Multi-task supervised fine-tuning for RAPPORT v2.
 
-This is the stage that turns the self-pretrained encoder into a decision model.
-It adds dev-based checkpoint selection, early stopping, family-balanced
-sampling, gradient accumulation and resumable checkpoints — all of which v1
-lacked.
+Adds dev-based checkpoint selection, early stopping, family-balanced sampling,
+correct gradient accumulation, atomic resumable checkpoints and per-family
+logging. These are the v1 failure modes the audit called out.
 
 Usage::
 
@@ -17,11 +16,14 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import random
 import sys
+import time
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from src.v2.config import V2Config  # noqa: E402
@@ -40,10 +42,30 @@ def cosine_lr(step: int, total: int, base: float, warmup: int) -> float:
 
 def autocast(device: torch.device):
     return torch.autocast(
-        device_type=device.type,
-        dtype=torch.float16,
-        enabled=device.type == "cuda",
+        device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"
     )
+
+
+def _to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    moved: dict[str, Any] = {}
+    for key, value in batch.items():
+        if torch.is_tensor(value):
+            moved[key] = value.to(device)
+        elif isinstance(value, dict):
+            moved[key] = {
+                inner: inner_value.to(device) if torch.is_tensor(inner_value) else inner_value
+                for inner, inner_value in value.items()
+            }
+        else:
+            moved[key] = value
+    return moved
+
+
+def _atomic_save(payload: dict[str, Any], path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
 
 
 @torch.no_grad()
@@ -58,20 +80,7 @@ def infer_family(
     model.eval()
     collected: dict[str, list[torch.Tensor]] = {}
     for start in range(0, len(rows), batch_size):
-        batch = collate(rows[start : start + batch_size], tokenizer, max_len)
-        batch = {
-            key: (
-                value.to(device)
-                if torch.is_tensor(value)
-                else {
-                    inner: inner_value.to(device)
-                    for inner, inner_value in value.items()
-                }
-                if isinstance(value, dict)
-                else value
-            )
-            for key, value in batch.items()
-        }
+        batch = _to_device(collate(rows[start : start + batch_size], tokenizer, max_len), device)
         with autocast(device):
             output = model(
                 batch["input_ids"],
@@ -79,6 +88,8 @@ def infer_family(
                 batch["dec_positions"],
                 batch["option_mask"],
                 batch["family_ids"],
+                batch["position_ids"],
+                batch["block_ids"],
             )
         pieces = {
             "logits": output.choice_logits.float().cpu(),
@@ -90,10 +101,8 @@ def infer_family(
             pieces[f"label_{key}"] = value.float().cpu() if torch.is_tensor(value) else value
         for key, value in pieces.items():
             collected.setdefault(key, []).append(value)
-    return {
-        key: torch.cat(values, dim=0) if values and torch.is_tensor(values[0]) else values
-        for key, values in collected.items()
-    }
+    model.train()
+    return {key: torch.cat(values, dim=0) for key, values in collected.items()}
 
 
 def evaluate(
@@ -113,10 +122,7 @@ def evaluate(
         if family in {"choice", "preference", "probability", "abstention"}:
             labels = {"gold": tensors["label_gold"].long()}
         elif family == "scoring":
-            labels = {
-                "scores": tensors["label_scores"],
-                "score_mask": tensors["label_score_mask"],
-            }
+            labels = {"scores": tensors["label_scores"], "score_mask": tensors["label_score_mask"]}
         elif family == "risk":
             labels = {"risk": tensors["label_risk"]}
         else:
@@ -146,8 +152,9 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup", type=int, default=300)
     parser.add_argument("--max-len", type=int, default=0)
-    parser.add_argument("--eval-every", type=int, default=500)
-    parser.add_argument("--patience", type=int, default=3)
+    parser.add_argument("--eval-every", type=int, default=250)
+    parser.add_argument("--save-every", type=int, default=1000)
+    parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--device", default="")
     parser.add_argument("--resume", default="auto")
@@ -157,12 +164,13 @@ def main() -> None:
     from scripts.v2.common import (
         choose_device,
         group_by_family,
-        macro_score,
         read_rows,
         risk_pos_weight,
         save_json,
     )
 
+    random.seed(args.seed)
+    np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = choose_device(args.device or None)
     tokenizer = V2Tokenizer.load(args.tokenizer)
@@ -179,24 +187,38 @@ def main() -> None:
 
     config = V2Config(vocab_size=tokenizer.vocab_size)
     if args.max_len:
-        config = V2Config(
-            vocab_size=tokenizer.vocab_size, max_len=args.max_len
-        )
+        config = V2Config(vocab_size=tokenizer.vocab_size, max_len=args.max_len)
     model = RapportV2(config).to(device)
-    if args.init and os.path.isfile(args.init):
+
+    if args.init:
+        if not os.path.isfile(args.init):
+            raise SystemExit(f"--init checkpoint not found: {args.init}")
         payload = torch.load(args.init, map_location="cpu", weights_only=False)
-        missing, unexpected = model.load_state_dict(payload["model"], strict=False)
-        print(
-            f"[sft] init from {args.init} "
-            f"(missing={len(missing)}, unexpected={len(unexpected)})"
-        )
+        saved = V2Config.from_dict(payload.get("config", {}))
+        if saved.vocab_size != config.vocab_size:
+            raise SystemExit(
+                f"init vocab {saved.vocab_size} != tokenizer vocab {config.vocab_size}"
+            )
+        missing, unexpected = model.load_state_dict(payload["model"], strict=True)
+        if missing or unexpected:
+            raise SystemExit(
+                f"init state mismatch: missing={sorted(missing)} unexpected={sorted(unexpected)}"
+            )
+        print(f"[sft] init from {args.init}")
     print(f"[sft] params={model.parameter_count() / 1e6:.2f}M")
 
-    head_names = {"choice_head", "score_head", "binary_head", "confidence_head",
-                  "family_scale", "family_bias", "dec_mlp", "dec_norm"}
+    head_prefixes = (
+        "choice_head",
+        "score_head",
+        "binary_head",
+        "dec_mlp",
+        "dec_norm",
+        "fusion",
+        "family_embedding",
+    )
     head_params, trunk_params = [], []
     for name, parameter in model.named_parameters():
-        (head_params if any(name.startswith(prefix) for prefix in head_names) else trunk_params).append(parameter)
+        (head_params if name.startswith(head_prefixes) else trunk_params).append(parameter)
     optimizer = torch.optim.AdamW(
         [
             {"params": trunk_params, "lr": args.lr},
@@ -211,130 +233,162 @@ def main() -> None:
     batcher = FamilyBatcher(train_by_family, args.batch, seed=args.seed)
     steps_per_epoch = batcher.steps_per_epoch()
     total_steps = max(1, steps_per_epoch * args.epochs)
+    print(f"[sft] steps/epoch={steps_per_epoch} total={total_steps}")
 
     out_dir = args.out
     os.makedirs(out_dir, exist_ok=True)
     best_path = os.path.join(out_dir, "best.pt")
     last_path = os.path.join(out_dir, "last.pt")
     global_step = 0
+    micro_total = 0
     best_score = -1.0
     bad_evals = 0
 
-    if args.resume == "auto":
-        resume_path = last_path if os.path.isfile(last_path) else ""
-    else:
-        resume_path = args.resume
+    resume_path = last_path if args.resume == "auto" else args.resume
     if resume_path and os.path.isfile(resume_path):
         payload = torch.load(resume_path, map_location="cpu", weights_only=False)
         model.load_state_dict(payload["model"])
         optimizer.load_state_dict(payload["optimizer"])
+        if scaler is not None and payload.get("scaler"):
+            scaler.load_state_dict(payload["scaler"])
         global_step = int(payload.get("step", 0))
+        micro_total = int(payload.get("micro_total", global_step * args.accum))
         best_score = float(payload.get("best_score", -1.0))
-        print(f"[sft] resumed at step {global_step} (best {best_score:.4f})")
+        bad_evals = int(payload.get("bad_evals", 0))
+        print(f"[sft] resumed at step {global_step} (best {best_score:.4f}, bad {bad_evals})")
 
-    model.train()
-    running = 0.0
-    seen = 0
-    for epoch in range(args.epochs):
-        for item in batcher.epoch():
-            family = item["family"]
-            batch = collate(item["rows"], tokenizer, config.max_len)
-            batch = {
-                key: (
-                    value.to(device)
-                    if torch.is_tensor(value)
-                    else {
-                        inner: inner_value.to(device)
-                        for inner, inner_value in value.items()
-                    }
-                    if isinstance(value, dict)
-                    else value
-                )
-                for key, value in batch.items()
-            }
-            lr_scale = cosine_lr(global_step, total_steps, 1.0, args.warmup)
-            for index, group in enumerate(optimizer.param_groups):
-                base = args.lr if index == 0 else args.head_lr
-                group["lr"] = base * lr_scale
-            optimizer.zero_grad(set_to_none=True)
-            with autocast(device):
-                output = model(
-                    batch["input_ids"],
-                    batch["attention_mask"],
-                    batch["dec_positions"],
-                    batch["option_mask"],
-                    batch["family_ids"],
-                )
-                loss, _ = total_loss(
-                    family, output, batch["labels"], pos_weight=pos_weight
-                )
-                loss = loss / args.accum
-            if scaler is not None:
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
-            running += float(loss.detach()) * args.accum
-            seen += 1
-            if seen % args.accum == 0:
-                if scaler is not None:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    optimizer.step()
-                global_step += 1
-                if global_step % 50 == 0:
-                    print(
-                        f"[sft] step {global_step}/{total_steps} "
-                        f"({family}) loss {running / max(1, seen):.4f}",
-                        flush=True,
-                    )
-                    running = 0.0
-                    seen = 0
-                if global_step % args.eval_every == 0:
-                    metrics, score = evaluate(
-                        model, dev_by_family, tokenizer, config.max_len, device
-                    )
-                    print(f"[sft] dev @ {global_step}: score={score:.4f} {metrics}", flush=True)
-                    payload = {
-                        "model": model.state_dict(),
-                        "optimizer": optimizer.state_dict(),
-                        "config": config.to_dict(),
-                        "tokenizer": args.tokenizer,
-                        "step": global_step,
-                        "best_score": max(best_score, score),
-                        "metrics": metrics,
-                    }
-                    torch.save(payload, last_path)
-                    save_json(os.path.join(out_dir, "dev_metrics.json"), metrics)
-                    if score > best_score:
-                        best_score = score
-                        bad_evals = 0
-                        payload["best_score"] = best_score
-                        torch.save(payload, best_path)
-                        print(f"[sft] new best -> {best_path}", flush=True)
-                    else:
-                        bad_evals += 1
-                        if bad_evals >= args.patience:
-                            print(f"[sft] early stop at step {global_step}", flush=True)
-                            break
-                    model.train()
-        if bad_evals >= args.patience:
-            break
+    def parameters() -> list[torch.nn.Parameter]:
+        return list(model.parameters())
 
-    if not os.path.isfile(best_path):
-        torch.save(
+    def save(path: str) -> None:
+        _atomic_save(
             {
                 "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scaler": scaler.state_dict() if scaler is not None else None,
                 "config": config.to_dict(),
                 "tokenizer": args.tokenizer,
                 "step": global_step,
+                "micro_total": micro_total,
                 "best_score": best_score,
+                "bad_evals": bad_evals,
             },
-            best_path,
+            path,
         )
+
+    from itertools import islice
+
+    def batch_stream():
+        for _ in range(args.epochs):
+            yield from batcher.epoch()
+
+    stream = batch_stream()
+    if global_step > 0:
+        # Exact resume: consume the micro-batches already applied. The family
+        # order is seeded, so this replays the same stream without retraining.
+        stream = islice(stream, global_step * args.accum, None)
+
+    model.train()
+    started = time.time()
+    running = 0.0
+    ran = 0
+    tokens_seen = 0
+    stop = False
+    for item in stream:
+        if global_step >= total_steps:
+            stop = True
+            break
+        family = item["family"]
+        batch = _to_device(collate(item["rows"], tokenizer, config.max_len), device)
+        if micro_total % args.accum == 0:
+            optimizer.zero_grad(set_to_none=True)
+        lr_scale = cosine_lr(global_step, total_steps, 1.0, args.warmup)
+        for index, group in enumerate(optimizer.param_groups):
+            base = args.lr if index == 0 else args.head_lr
+            group["lr"] = base * lr_scale
+        with autocast(device):
+            output = model(
+                batch["input_ids"],
+                batch["attention_mask"],
+                batch["dec_positions"],
+                batch["option_mask"],
+                batch["family_ids"],
+                batch["position_ids"],
+                batch["block_ids"],
+            )
+            loss, components = total_loss(
+                family, output, batch["labels"], pos_weight=pos_weight
+            )
+            loss = loss / args.accum
+        if scaler is not None:
+            scaler.scale(loss).backward()
+        else:
+            loss.backward()
+        running += float(loss.detach()) * args.accum
+        ran += 1
+        tokens_seen += int(batch["attention_mask"].sum())
+        micro_total += 1
+
+        if micro_total % args.accum == 0:
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                grad_norm = torch.nn.utils.clip_grad_norm_(parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(parameters(), 1.0)
+                optimizer.step()
+            global_step += 1
+            if global_step % args.log_every == 0:
+                elapsed = max(1e-6, time.time() - started)
+                print(
+                    f"[sft] step {global_step}/{total_steps} ({family}) "
+                    f"loss {running / max(1, ran):.4f} "
+                    f"gn {float(grad_norm):.2f} tok/s {tokens_seen / elapsed:.0f} "
+                    f"{components}",
+                    flush=True,
+                )
+                running = 0.0
+                ran = 0
+                tokens_seen = 0
+                started = time.time()
+            if global_step % args.save_every == 0:
+                save(last_path)
+            if global_step % args.eval_every == 0:
+                metrics, score = evaluate(
+                    model, dev_by_family, tokenizer, config.max_len, device
+                )
+                print(f"[sft] dev @ {global_step}: score={score:.4f} {metrics}", flush=True)
+                save(last_path)
+                save_json(os.path.join(out_dir, "dev_metrics.json"), metrics)
+                if score > best_score:
+                    best_score = score
+                    bad_evals = 0
+                    save(best_path)
+                    print(f"[sft] new best -> {best_path}", flush=True)
+                else:
+                    bad_evals += 1
+                    if bad_evals >= args.patience:
+                        print(f"[sft] early stop at step {global_step}", flush=True)
+                        stop = True
+                        break
+                model.train()
+
+    # Flush the final partial accumulation window.
+    if micro_total % args.accum != 0 and not stop:
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(parameters(), 1.0)
+            optimizer.step()
+        global_step += 1
+
+    if not os.path.isfile(best_path):
+        raise SystemExit("no dev-selected checkpoint was produced; refusing to ship a model")
+
     save_json(
         os.path.join(out_dir, "train_summary.json"),
         {
