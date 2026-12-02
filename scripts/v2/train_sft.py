@@ -232,7 +232,7 @@ def main() -> None:
 
     batcher = FamilyBatcher(train_by_family, args.batch, seed=args.seed)
     steps_per_epoch = batcher.steps_per_epoch()
-    total_steps = max(1, steps_per_epoch * args.epochs)
+    total_steps = max(1, steps_per_epoch * args.epochs // args.accum)
     print(f"[sft] steps/epoch={steps_per_epoch} total={total_steps}")
 
     out_dir = args.out

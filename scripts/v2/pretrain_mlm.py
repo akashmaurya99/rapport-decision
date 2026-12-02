@@ -22,6 +22,7 @@ import math
 import os
 import random
 import sys
+import time
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -213,6 +214,7 @@ def main() -> None:
     mask_id = tokenizer.id_of("[MASK]")
 
     start_step = 0
+    start_micro = 0
     best_dev = float("inf")
     if args.resume and os.path.isfile(args.resume):
         payload = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -223,6 +225,7 @@ def main() -> None:
             scaler.load_state_dict(payload["scaler"])
         generator.set_state(payload["generator"])
         start_step = int(payload.get("step", 0))
+        start_micro = int(payload.get("micro", start_step * args.accum))
         best_dev = float(payload.get("best_dev", float("inf")))
         print(f"[pretrain] resumed at step {start_step} (best dev {best_dev:.4f})")
 
@@ -252,18 +255,43 @@ def main() -> None:
     model.train()
     head.train()
     running = 0.0
-    micro = 0
     micro_window = 0
     tokens_seen = 0
-    start_time = __import__("time").time()
-    for step in range(start_step, args.steps):
-        lr = cosine_lr(step, args.steps, args.lr, args.warmup)
+    start_time = time.time()
+    total_micro = args.steps * args.accum
+
+    def save(path: str, opt_step: int, dev: float | None = None) -> None:
+        _atomic_save(
+            {
+                "model": model.state_dict(),
+                "head": head.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scaler": scaler.state_dict() if scaler is not None else None,
+                "generator": generator.get_state(),
+                "config": config.to_dict(),
+                "tokenizer": args.tokenizer,
+                "step": opt_step,
+                "micro": micro,
+                "best_dev": best_dev,
+                "dev_loss": dev,
+            },
+            path,
+        )
+
+    for micro in range(start_micro, total_micro):
+        opt_step = micro // args.accum
+        lr = cosine_lr(opt_step, args.steps, args.lr, args.warmup)
         for group in optimizer.param_groups:
             group["lr"] = lr
         if micro % args.accum == 0:
             optimizer.zero_grad(set_to_none=True)
         index = train_index[torch.randint(0, len(train_index), (args.batch,), generator=generator)]
-        batch = {key: value.to(device) for key, value in _batch(index, flat_ids, flat_pos, flat_block, offsets, lengths, args.seq).items()}
+        batch = {
+            key: value.to(device)
+            for key, value in _batch(
+                index, flat_ids, flat_pos, flat_block, offsets, lengths, args.seq
+            ).items()
+        }
         masked, labels = mlm_mask(
             batch["input_ids"], tokenizer.pad_id, mask_id, config.vocab_size,
             generator, args.mask_rate,
@@ -284,9 +312,8 @@ def main() -> None:
         running += float(loss.detach()) * args.accum
         micro_window += 1
         tokens_seen += int(batch["attention_mask"].sum())
-        micro += 1
 
-        if micro % args.accum == 0:
+        if (micro + 1) % args.accum == 0:
             if scaler is not None:
                 scaler.unscale_(optimizer)
                 grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
@@ -295,10 +322,11 @@ def main() -> None:
             else:
                 grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
                 optimizer.step()
-            if step % args.log_every == 0:
-                elapsed = max(1e-6, __import__("time").time() - start_time)
+            global_step = opt_step + 1
+            if global_step % args.log_every == 0:
+                elapsed = max(1e-6, time.time() - start_time)
                 print(
-                    f"[pretrain] step {step}/{args.steps} lr {lr:.2e} "
+                    f"[pretrain] step {global_step}/{args.steps} lr {lr:.2e} "
                     f"loss {running / max(1, micro_window):.4f} "
                     f"gn {float(grad_norm):.2f} tok/s {tokens_seen / elapsed:.0f}",
                     flush=True,
@@ -306,40 +334,23 @@ def main() -> None:
                 running = 0.0
                 micro_window = 0
                 tokens_seen = 0
-                start_time = __import__("time").time()
-            if step and step % args.eval_every == 0:
+                start_time = time.time()
+            if global_step % args.save_every == 0:
+                save(args.out, global_step)
+                print(f"[pretrain] checkpoint @ {global_step} -> {args.out}", flush=True)
+            if global_step and global_step % args.eval_every == 0:
                 dev = dev_loss()
-                print(f"[pretrain] dev loss {dev:.4f} @ {step}", flush=True)
-                payload = {
-                    "model": model.state_dict(),
-                    "head": head.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "scaler": scaler.state_dict() if scaler is not None else None,
-                    "generator": generator.get_state(),
-                    "config": config.to_dict(),
-                    "tokenizer": args.tokenizer,
-                    "step": step,
-                    "best_dev": min(best_dev, dev),
-                    "dev_loss": dev,
-                }
-                _atomic_save(payload, args.out)
-                save_json(os.path.join(os.path.dirname(args.out), "pretrain_metrics.json"), {"step": step, "dev_loss": dev})
+                print(f"[pretrain] dev loss {dev:.4f} @ {global_step}", flush=True)
+                save(args.out, global_step, dev)
+                save_json(
+                    os.path.join(os.path.dirname(args.out), "pretrain_metrics.json"),
+                    {"step": global_step, "dev_loss": dev},
+                )
                 if dev < best_dev:
                     best_dev = dev
-                    _atomic_save(payload, args.out.replace(".pt", "-best.pt"))
+                    save(args.out.replace(".pt", "-best.pt"), global_step, dev)
 
-    payload = {
-        "model": model.state_dict(),
-        "head": head.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "scaler": scaler.state_dict() if scaler is not None else None,
-        "generator": generator.get_state(),
-        "config": config.to_dict(),
-        "tokenizer": args.tokenizer,
-        "step": args.steps,
-        "best_dev": best_dev,
-    }
-    _atomic_save(payload, args.out)
+    save(args.out, args.steps)
     print(f"[pretrain] done -> {args.out}")
 
 
