@@ -11,11 +11,12 @@
 | Tokenizer | 16,384-token byte-level BPE, trained from scratch on this corpus |
 | Context | 576 tokens (v2.1) |
 | Pretraining | Masked language modelling on the SFT layout, random init, ~41M tokens |
-| Fine-tuning | Multi-task SFT, family-balanced, dev-selected checkpoint |
+| Fine-tuning | Full 144k train, 1 epoch, context 576, choice×2/scoring×1.5/risk×1.5 |
 | Inputs | `(family, goal, state, options)` — text only |
 | Outputs | listwise probabilities, per-option scores, per-slot binary decisions, risk flags, calibrated confidence, abstention |
 | Trained on | 1× Google Colab T4 (16 GB) |
 | Version | **2.1.0** |
+| Release artifact | `runs/v2/bundle_v21c` (SHA256SUMS verified) |
 
 ## Intended use
 

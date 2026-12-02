@@ -126,7 +126,7 @@ versioned with the weights; never edit it by hand.
 explicitly with:
 
 ```bash
-python -m scripts.v2.verify_bundle --bundle runs/v2/bundle_v21
+python -m scripts.v2.verify_bundle --bundle runs/v2/bundle_v21c
 ```
 
 It checks every file, loads the model, and runs a deterministic smoke

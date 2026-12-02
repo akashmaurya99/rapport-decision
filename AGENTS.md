@@ -29,11 +29,17 @@ Rules of the road:
 
 ## RAPPORT v2 (current codebase)
 
-- Implementation: `src/v2/` (model, tokenizer, data, losses, metrics, calibration).
-- Pipeline: `scripts/v2/` (corpus, tokenizer, MLM pretraining, SFT, evaluation).
-- Tests: `tests/v2/`. Run `make test`.
-- Design and root-cause analysis: `docs/V2_ARCHITECTURE.md`.
+- Release: **v2.1.0**, 49,637,382 parameters, trained from scratch.
+- Implementation: `src/v2/` (model, tokenizer, data, losses, metrics,
+  calibration, predictor, policy, bundle integrity).
+- Pipeline: `scripts/v2/` (corpus, tokenizer, MLM pretraining, SFT, evaluation,
+  export, CLI, verifier).
+- Tests: `tests/v2/` — **65 tests**. Run `make test`.
+- Docs: `docs/V2_ARCHITECTURE.md`, `MODEL_CARD.md`, `DEPLOYMENT.md`,
+  `V2_FINAL_REPORT.md`, `CHANGELOG.md`.
 - No pretrained weights. The tokenizer and the MLM stage are trained from
   scratch on the project corpus.
-- The v1 marker/cosine implementation is removed; it is preserved only as the
-  `v1-final` git tag. Do not reintroduce it.
+- Supported heads: probability, abstention, preference (review-only).
+  Experimental: choice, scoring, risk. `>90%` overall is not achieved.
+- v1 is removed; it is preserved only as the `v1-final` git tag. Do not
+  reintroduce it.

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rapport"
-version = "2.0.0"
+version = "2.1.0"
 description = "RAPPORT v2 — a from-scratch, non-autoregressive decision model"
 readme = "README.md"
 requires-python = ">=3.11"

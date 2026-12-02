@@ -2,7 +2,8 @@
 
 Current version: **v2.1** (improved fine-tune). Baseline: v2.0.
 Hardware: 1× Google Colab T4 (16 GB). No pretrained weights.
-Code: `9350003`. Model: 49,637,382 parameters, from scratch.
+Code: `a8d3d18` (hardened). Model: 49,637,382 parameters, from scratch.
+Release artifact: `runs/v2/bundle_v21c` (checksummed).
 
 ## What ran
 
@@ -103,7 +104,7 @@ runs/v2/sft_v21/best.pt             v2.1 dev-selected checkpoint (score 0.3466)
 runs/v2/report_v21b/report.json     final test metrics + per-family thresholds
 runs/v2/report_v21b/ood_report.json OOD metrics
 runs/v2/report_v21b/calibration.json
-runs/v2/bundle_v21/                 deployable bundle (weights, tokenizer, calibration, policy)
+runs/v2/bundle_v21c/                release bundle (weights, tokenizer, calibration, policy, SHA256SUMS)
 ```
 
 ## Post-v2.1 hardening (no retraining required)
@@ -113,7 +114,8 @@ Root fixes applied after the v2.1 metrics were measured:
 1. **Structure-injection vulnerability** — content text is now encoded with
    special-token matching disabled; a `[DEC]` in user input is ordinary text.
 2. **Risk calibration model** — per-category temperatures replace the single
-   clamped scalar; thresholds are refit on the calibrated probabilities.
+   clamped scalar; thresholds are refit on the calibrated probabilities. This
+   is a calibration fix, not a capability fix: risk remains experimental.
 3. **Bundle integrity** — `SHA256SUMS` is written on export and verified on
    load; a tampered bundle is rejected. `verify_bundle` checks and smoke-tests.
 4. **Per-family abstention thresholds** — the pooled threshold is gone.

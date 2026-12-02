@@ -1,21 +1,48 @@
 # RAPPORT v2
 
-RAPPORT is a **from-scratch, non-autoregressive decision model**. It reads a
-state (context, passage, conversation, or document) plus a set of candidate
-options and returns, in one forward pass:
+**A from-scratch, non-autoregressive decision model.** No pretrained weights:
+the tokenizer, the language-model pretraining and the supervised model are all
+trained in this repository.
 
-- a **listwise choice** over the options,
+RAPPORT reads a state (passage, context, conversation, or document) plus a set
+of candidate options and returns, in **one forward pass**:
+
+- a **listwise distribution** over the options,
 - a **score** in `[0, 1]` per option,
-- a **binary decision** per option slot (`noul` / risk category),
-- a **calibrated confidence**.
+- a **binary decision** per slot (`noul` / risk category),
+- a **calibrated confidence** and an explicit **abstention** decision.
 
-No text is generated. No pretrained weights are used: the tokenizer, the
-language-model pretraining and the supervised model are all trained here.
+It never generates text. It is a bounded decision layer, not a chatbot.
 
-This repository was rebuilt from the root. The v1 marker/cosine model is gone;
-it is preserved only as the `v1-final` git tag. See
-[`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md) for the full design and the
-verified root-cause table for why v1 failed.
+Current release: **v2.1** · 49,637,382 parameters · 65 tests · Python 3.11/3.12.
+
+---
+
+## Results (held-out test, 16,790 rows)
+
+| Family | Metric | v2.1 | Chance | Status |
+|---|---|---|---|---|
+| probability | accuracy / ECE | **0.829 / 0.013** | 0.50 | **supported** |
+| abstention | accuracy / ECE | **0.738 / 0.013** | 0.50 | **supported** |
+| preference | accuracy / ECE | **0.644 / 0.018** | 0.50 | **supported (review-only)** |
+| choice | accuracy / chance-corrected | 0.329 / 0.105 | 0.25 | experimental |
+| scoring | pairwise / Spearman | 0.536 / 0.136 | 0.50 | experimental |
+| risk | AUROC / macro-F1 | 0.696 / 0.161 | 0.50 | experimental |
+
+OOD (4,017 document-disjoint rows): probability 0.833, abstention 0.777,
+preference 0.636, choice 0.317, scoring pairwise 0.561, risk AUROC 0.729.
+
+Calibration is fitted on a dedicated `calib` split, never on dev or test.
+Per-family abstention thresholds at a 5% selective-error budget: probability
+0.914 (28% auto coverage), abstention 0.817 (45%), preference 0.948 (0.1%,
+review-only), choice 1.01 (always review).
+
+**Honest limits:** choice, scoring and risk are not enterprise-ready.
+**>90% overall is not achieved.** See
+[`docs/V2_FINAL_REPORT.md`](docs/V2_FINAL_REPORT.md) and
+[`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
+
+---
 
 ## Architecture
 
@@ -24,144 +51,202 @@ verified root-cause table for why v1 failed.
       [OPT] option₁ [DEC] [OPT] option₂ [DEC] …
 ```
 
-- **One bidirectional pass.** The `[DEC]` decision slot comes **after** each
-  option, so its hidden state has actually read the option (Laya pattern).
-- 12 pre-RMSNorm blocks, d=512, 8 heads, SwiGLU 1408, RoPE, QK-norm,
-  **~49.6M params**. Option spans are **block-isolated** and share logical
-  positions, so option order is not signal; a zero-initialised fusion layer
+- **One bidirectional pass.** The `[DEC]` slot comes **after** each option, so
+  its hidden state has read the option (Laya pattern).
+- 12 pre-RMSNorm blocks, d=512, 8 heads, SwiGLU 1408, RoPE, QK-norm.
+- **Option spans are block-isolated** and share logical positions, so option
+  order is not signal; a zero-initialised fusion layer over the `[DEC]` vectors
   restores the listwise comparison.
-- Typed heads on `[DEC]`: listwise logit, CORAL ordinal score, binary logit.
-- Risk is eight declared category names scored as independent slots with an
-  asymmetric loss — no hashed category table.
-- Confidence is the calibrated max option probability.
+- Heads on `[DEC]`: listwise logit, **CORAL** ordinal score, binary logit.
+- Risk is eight declared category names with an **asymmetric loss** — no hashed
+  taxonomy.
+- Content text is encoded with special-token matching disabled, so user input
+  cannot forge `[DEC]`/`[OPT]` structure.
 
-## Quickstart
+Full design: [`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md).
+
+---
+
+## Install
 
 ```bash
-python -m pip install -e .[dev]
+python -m pip install -e ".[dev]"
+```
 
-# 1. Corpus (permissive sources only; see the table below)
+## Quickstart (reference v2.1 recipe, one T4)
+
+```bash
+# 1. Build the corpus: train/dev/calib/test/ood + manifest
 python -m scripts.v2.build_corpus --out data/v2 --per-family 40000
-# emits train/dev/calib/test/ood.parquet + manifest.json
 
-# 2. Own tokenizer (byte-level BPE, 16k)
+# 2. Train the tokenizer from scratch (byte-level BPE, 16k)
 python -m scripts.v2.train_tokenizer \
   --data data/v2/train.parquet --out artifacts/v2/tokenizer --vocab-size 16384
 
-# 3. Own MLM pretraining (random init; this is not a pretrained model)
+# 3. MLM pretraining from random init, on the SFT layout
+#    --steps counts OPTIMIZER steps (batch 32 x accum 2 = effective 64)
 python -m scripts.v2.pretrain_mlm \
   --data data/v2/train.parquet --tokenizer artifacts/v2/tokenizer \
-  --out runs/v2/pretrain.pt --steps 20000 --batch 16 --seq 512
+  --out runs/v2/pretrain.pt --steps 1250 --batch 32 --accum 2 --seq 512 \
+  --lr 6e-4 --eval-every 250 --save-every 250
 
-# 4. Multi-task fine-tune (dev-based checkpoint selection)
+# 4. Multi-task SFT (full train, choice/scoring/risk upweighted)
 python -m scripts.v2.train_sft \
   --data-dir data/v2 --tokenizer artifacts/v2/tokenizer \
-  --init runs/v2/pretrain.pt --out runs/v2/sft --epochs 3
-
-# 5a. Deployable bundle
-python -m scripts.v2.export --checkpoint runs/v2/sft/best.pt \
-  --tokenizer artifacts/v2/tokenizer --out runs/v2/bundle \
-  --calibration runs/v2/report/calibration.json
-
-# 5b. CLI + integrity verification
-python -m scripts.v2.predict --bundle runs/v2/bundle --policy
-python -m scripts.v2.verify_bundle --bundle runs/v2/bundle
+  --init runs/v2/pretrain.pt --out runs/v2/sft_v21 \
+  --epochs 1 --batch 32 --accum 2 --max-len 576 \
+  --eval-every 250 --patience 3 --lr 2e-4 --head-lr 1e-3 \
+  --family-weights "choice=2.0,scoring=1.5,risk=1.5"
 
 # 5. Held-out evaluation + calibration (fitted on calib only)
 python -m scripts.v2.evaluate \
   --data-dir data/v2 --tokenizer artifacts/v2/tokenizer \
-  --checkpoint runs/v2/sft/best.pt --out runs/v2/report
+  --checkpoint runs/v2/sft_v21/best.pt --out runs/v2/report_v21
+
+# 6. Deployable bundle (weights + tokenizer + calibration + policy + SHA256SUMS)
+python -m scripts.v2.export \
+  --checkpoint runs/v2/sft_v21/best.pt \
+  --tokenizer artifacts/v2/tokenizer \
+  --out runs/v2/bundle_v21 \
+  --calibration runs/v2/report_v21/calibration.json
+
+# 7. Verify integrity + load + deterministic smoke prediction
+python -m scripts.v2.verify_bundle --bundle runs/v2/bundle_v21
+
+# 8. CLI
+python -m scripts.v2.predict --bundle runs/v2/bundle_v21 --policy
+python -m scripts.v2.predict --bundle runs/v2/bundle_v21 \
+  --family probability --goal "Is the claim true?" \
+  --state "Water boils at 100C at sea level." \
+  --option "the claim is supported by the evidence" \
+  --option "the claim is contradicted by the evidence"
+
+# 9. Tests
+python -m pytest tests/v2 -q
 ```
 
-`make help` lists the same stages.
+`make help` lists the same stages. Checkpoints are atomic and resumable
+(`--resume` restores model, optimizer, scaler and RNG). Dev selection,
+calibration and test are separate splits.
+
+---
+
+## Inference API
+
+```python
+from src.v2.predictor import Predictor, DecisionRequest
+
+model = Predictor.from_bundle("runs/v2/bundle_v21", device="cpu")
+result = model.predict(DecisionRequest(
+    family="probability",
+    goal="Is the claim true?",
+    state="Water boils at 100C at sea level.",
+    options=("the claim is supported by the evidence",
+             "the claim is contradicted by the evidence"),
+))
+print(result.as_dict())
+# {..., "confidence": 0.94, "abstained": False,
+#  "reliability": "supported", "warnings": []}
+```
+
+`DecisionResult` always includes `reliability` (`supported` / `experimental` /
+`abstain`) and `warnings`. Weak heads cannot silently look production-ready.
+
+---
+
+## Reliability policy
+
+| Family | Status | Meaning |
+|---|---|---|
+| probability | supported | use with human review; 28% auto coverage at 5% error |
+| abstention | supported | 45% auto coverage at 5% error |
+| preference | supported (review-only) | ranking signal; 0.1% auto coverage |
+| choice / scoring / risk | experimental | never automate; see warnings |
+
+`abstained = true` means *do not auto-decide*; the ranked output is still
+returned for human review. Risk must **never** be used as a safety gate.
+
+---
 
 ## Data sources (permissive only)
 
 | Family | Source | License | Label |
 |---|---|---|---|
 | choice | `cais/mmlu` auxiliary_train | MIT | real gold option |
-| preference | `Anthropic/hh-rlhf` | MIT | real chosen/rejected (full text) |
-| scoring | `nvidia/HelpSteer2` | CC-BY-4.0 | real 0–4 Likert per attribute |
+| preference | `Anthropic/hh-rlhf` | MIT | real chosen/rejected |
+| scoring | `nvidia/HelpSteer2` | CC-BY-4.0 | real 0–4 Likert |
 | probability | `copenlu/fever_gold_evidence` | CC-BY-SA-3.0 | real SUPPORTS/REFUTES |
 | abstention | `rajpurkar/squad_v2` | CC-BY-SA-4.0 | real `is_impossible` |
-| risk | `nvidia/Aegis-AI-Content-Safety-Dataset-2.0` | CC-BY-4.0 | real category names |
+| risk | `nvidia/Aegis-AI-Content-Safety-Dataset-2.0` | CC-BY-4.0 | real categories |
 
 Excluded by construction: AbstentionBench, Nectar, SciQ, PKU-SafeRLHF,
 BeaverTails, ToxicChat, SciFact, RACE — non-commercial or unclear provenance.
 
-The builder enforces: question appears once; no character clipping (the
-encoder budget preserves the tail); options shuffled with label remap; dedup
-before splitting; group-disjoint source-aware splits; no post-hoc 13-gram
-quarantine; `(state, options)` cannot carry two labels; risk categories map
-through one declared table.
+**Licensing note:** FEVER and SQuAD 2.0 are share-alike (CC-BY-SA). A derived
+corpus or weights may inherit obligations; review before commercial
+redistribution.
 
-## Reference GPU recipe (one T4, audited)
+Corpus invariants enforced by the builder:
 
-The exact run used for the first end-to-end v2 checkpoint:
+- question once, in `state`; no character clipping (budget preserves the tail);
+- options shuffled with label remap; gold balanced;
+- dedup before splitting; **document-level**, cross-family groups (2048-char
+  identity, not a 400-char prefix);
+- 70/10/10/8/2 train/dev/calib/test/ood; 0 groups straddle splits;
+- no post-hoc 13-gram quarantine that hollows out dev/test;
+- `(state, options)` cannot carry two labels;
+- one declared risk taxonomy, never hashed.
 
-```bash
-# 1. MLM on the SFT layout, 2,500 steps, effective batch 64
-python -m scripts.v2.pretrain_mlm --data data/v2/train.parquet \
-  --tokenizer artifacts/v2/tokenizer --out runs/v2/pretrain.pt \
-  --steps 2500 --batch 32 --accum 2 --seq 512 --lr 6e-4 \
-  --eval-every 500 --save-every 500
-
-# 2. SFT on a balanced 60k subset (10k per family), 2 epochs
-python -m scripts.v2.train_sft --data-dir data/v2sft \
-  --tokenizer artifacts/v2/tokenizer --init runs/v2/pretrain.pt \
-  --out runs/v2/sft --epochs 2 --batch 32 --accum 2 --max-len 512 \
-  --eval-every 250 --patience 3 --lr 2e-4 --head-lr 1e-3
-
-# 3. Calibrated evaluation on test + OOD (calibration fitted on calib)
-python -m scripts.v2.evaluate --data-dir data/v2 \
-  --tokenizer artifacts/v2/tokenizer \
-  --checkpoint runs/v2/sft/best.pt --out runs/v2/report
-```
-
-Checkpoints are atomic and resumable; `--resume` restores model, optimizer,
-scaler and RNG state. Dev selection, early stopping and calibration splits are
-separate by construction.
+---
 
 ## Layout
 
 ```
-src/v2/            production model, tokenizer, data, losses, metrics, calibration
-scripts/v2/        corpus builder, tokenizer, MLM pretrain, SFT, evaluation
-tests/v2/          unit tests for every v2 module
-configs/v2/        recorded training recipe
-docs/              architecture and root-cause analysis
+src/v2/
+  config.py        architecture + family/risk taxonomy
+  tokenizer.py     content-safe byte-level BPE
+  data.py          row contract, budgeted encoder, collator, sampler
+  model.py         block-isolated encoder + decision slots + fusion
+  losses.py        listwise CE, CORAL, pairwise, ASL
+  metrics.py       per-family, chance-corrected, ECE/AUROC/AP
+  calibration.py   per-family temperature, per-category risk temperature/thresholds
+  predictor.py     bundle loader, postprocess, reliability
+  policy.py        supported vs experimental heads
+  bundle.py        SHA256SUMS write/verify
+scripts/v2/
+  build_corpus.py  data builder
+  train_tokenizer.py
+  pretrain_mlm.py
+  train_sft.py
+  evaluate.py
+  export.py
+  predict.py       CLI
+  verify_bundle.py integrity + smoke test
+  checksum.py
+tests/v2/          65 tests
+configs/v2/        recorded recipe
+docs/              architecture, model card, deployment, final report
+.github/workflows/ci.yml
 ```
 
-## Status (honest)
+The v1 marker/cosine implementation is removed; it exists only as the
+`v1-final` git tag.
 
-The v2 pipeline is **implemented, audited, trained and evaluated** end to end
-on one T4. The corrected corpus is **206,461 rows**: train 144,397 / dev
-20,726 / calib 20,531 / test 16,790 / OOD 4,017. Labels are balanced, every
-risk category has positives, **0** document groups straddle splits, and **0**
-test passages overlap train (the v1 leak was 88.7% on choice and 99.2% on
-abstention).
+---
 
-Held-out test results, v2.1 (49.6M params, from scratch):
+## Security and integrity
 
-| Family | Metric | v2.1 | Chance |
-|---|---|---|---|
-| probability | accuracy | **0.829** | 0.50 |
-| abstention | accuracy | **0.738** | 0.50 |
-| preference | accuracy | **0.644** | 0.50 |
-| choice | accuracy | 0.329 | 0.25 |
-| scoring | pairwise | 0.536 | 0.50 |
-| risk | AUROC | 0.696 | 0.50 |
+- **No structure injection:** content is encoded with `encode_text` (no
+  special-token matching). A literal `[DEC]` in user text is ordinary text.
+- **Checksummed bundles:** export writes `SHA256SUMS`; `from_bundle` rejects a
+  tampered bundle; `verify_bundle` checks every file, loads the model and runs a
+  smoke prediction.
+- **CI:** tests + CLI policy check on Python 3.11/3.12.
 
-Top-label ECE is **0.012–0.018** for the four listwise families after
-calibration. Probability and abstention are usable for human-in-the-loop
-automation (28% and 45% auto-decision coverage at a 5% error budget);
-preference is review-only (0.1% coverage). Choice, scoring and risk remain
-**experimental**. **>90% overall is not achieved.**
-Full numbers and next steps: [`docs/V2_FINAL_REPORT.md`](docs/V2_FINAL_REPORT.md). The
-previous "0.788 accuracy" belonged to v1 and was an artifact of a data bug
-(gold always in option slot 0); it has been removed with the v1 code.
+## Docs
 
-Acceptance gates for a trained checkpoint are in
-[`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md) §10: every family above its
-chance floor, test ECE ≤ 0.05 with calibration fitted on dev only, and an
-exported bundle that reproduces the training-time encoding exactly.
+- [Architecture](docs/V2_ARCHITECTURE.md)
+- [Model card](docs/MODEL_CARD.md)
+- [Deployment](docs/DEPLOYMENT.md)
+- [Final report](docs/V2_FINAL_REPORT.md)
+- [Changelog](docs/CHANGELOG.md)

@@ -11,9 +11,9 @@ model:
   n_layers: 12
   n_heads: 8
   ffn_hidden: 1408
-  max_len: 768
+  max_len: 768          # config default; the v2.1 reference run used 576
   dropout: 0.1
-  parameters_estimate: 48000000
+  parameters_estimate: 49637382
 
 stages:
   corpus:
@@ -35,23 +35,25 @@ stages:
     batch: 32
     grad_accum: 2
     lr: 6.0e-4
-    steps: 2500
+    steps: 1250          # optimizer steps; reference = 2500 micro-batches at accum 2
   sft:
     script: scripts.v2.train_sft
-    data: "balanced 60k subset (10k per family)"
-    epochs: 2
+    data: "full 144,397-row train split"
+    epochs: 1
     batch: 32
     grad_accum: 2
-    max_len: 512
+    max_len: 576
     lr: 2.0e-4
     head_lr: 1.0e-3
     weight_decay: 0.01
-    warmup: 300
+    warmup: 200
     eval_every: 250
-    patience: 4
+    patience: 3
+    family_weights: "choice=2.0, scoring=1.5, risk=1.5"
     selection: "dev macro score (chance-corrected)"
   calibration:
     script: scripts.v2.evaluate
     temperature: "per family, fitted on calib (not dev selection)"
     risk_thresholds: "per category, FPR <= 0.05 on calib, fail-closed"
-    abstention: "coverage curve on calib"
+    risk_temperatures: "per category, fitted on calib"
+    abstention: "per family, coverage curve at <=5% selective error on calib"
