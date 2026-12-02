@@ -239,10 +239,11 @@ def main() -> None:
                     generator, args.mask_rate,
                 )
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_cuda):
-                    logits = head(model.encode(masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]))
-                    loss = F.cross_entropy(
-                        logits.reshape(-1, config.vocab_size), labels.reshape(-1), ignore_index=-100
-                    )
+                    hidden = model.encode(masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"])
+                    flat_labels = labels.reshape(-1)
+                    keep = flat_labels != -100
+                    logits = head(hidden.reshape(-1, config.d_model)[keep])
+                    loss = F.cross_entropy(logits.float(), flat_labels[keep])
                 losses.append(float(loss))
         model.train()
         head.train()
@@ -252,6 +253,7 @@ def main() -> None:
     head.train()
     running = 0.0
     micro = 0
+    micro_window = 0
     tokens_seen = 0
     start_time = __import__("time").time()
     for step in range(start_step, args.steps):
@@ -270,16 +272,17 @@ def main() -> None:
             hidden = model.encode(
                 masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]
             )
-            logits = head(hidden)
-            loss = F.cross_entropy(
-                logits.reshape(-1, config.vocab_size), labels.reshape(-1), ignore_index=-100
-            )
+            flat_labels = labels.reshape(-1)
+            keep = flat_labels != -100
+            logits = head(hidden.reshape(-1, config.d_model)[keep])
+            loss = F.cross_entropy(logits.float(), flat_labels[keep])
             loss = loss / args.accum
         if scaler is not None:
             scaler.scale(loss).backward()
         else:
             loss.backward()
         running += float(loss.detach()) * args.accum
+        micro_window += 1
         tokens_seen += int(batch["attention_mask"].sum())
         micro += 1
 
@@ -296,11 +299,12 @@ def main() -> None:
                 elapsed = max(1e-6, __import__("time").time() - start_time)
                 print(
                     f"[pretrain] step {step}/{args.steps} lr {lr:.2e} "
-                    f"loss {running / max(1, args.accum):.4f} "
+                    f"loss {running / max(1, micro_window):.4f} "
                     f"gn {float(grad_norm):.2f} tok/s {tokens_seen / elapsed:.0f}",
                     flush=True,
                 )
                 running = 0.0
+                micro_window = 0
                 tokens_seen = 0
                 start_time = __import__("time").time()
             if step and step % args.eval_every == 0:
