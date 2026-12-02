@@ -16,7 +16,7 @@
 | Outputs | listwise probabilities, per-option scores, per-slot binary decisions, risk flags, calibrated confidence, abstention |
 | Trained on | 1× Google Colab T4 (16 GB) |
 | Version | **2.1.0** |
-| Release artifact | `runs/v2/bundle_v21c` (SHA256SUMS verified) |
+| Release artifact | `runs/v2/bundle_v21` (SHA256SUMS verified) |
 
 ## Intended use
 
