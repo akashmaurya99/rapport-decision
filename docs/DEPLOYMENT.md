@@ -99,7 +99,11 @@ different taxonomy.
 - `risk_thresholds[category]` — per-category threshold at FPR ≤ 5% on calib
   (fail-closed: a category without enough evidence gets `1.01`, i.e. never
   fires);
-- `abstention_threshold` — confidence below which a human should review.
+- `abstention_thresholds[family]` — per-family confidence below which a human
+  must review (the pooled `abstention_threshold` is kept only for backward
+  compatibility). v2.1: probability 0.914 (28% auto coverage), abstention
+  0.817 (45%), preference 0.948 (0.1%, review-only), choice 1.01 (always
+  review).
 
 Recalibrate when live ECE or abstention rate drifts. Keep the calibration map
 versioned with the weights; never edit it by hand.
@@ -127,6 +131,7 @@ Verify before loading in production.
 
 ## Supported scope
 
-Only `probability`, `abstention`, and `preference` are `supported` in v2.0.
+Only `probability`, `abstention`, and `preference` are `supported` in v2.1
+(preference is review-only).
 `choice`, `scoring`, and `risk` are `experimental`. That is a deliberate,
 evidence-based gate, not a missing feature.

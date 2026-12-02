@@ -9,13 +9,13 @@
 | Parameters | 49,637,382 |
 | Architecture | 12 layers, d=512, 8 heads, SwiGLU 1408, RoPE, QK-norm, block-isolated option attention, zero-init listwise fusion |
 | Tokenizer | 16,384-token byte-level BPE, trained from scratch on this corpus |
-| Context | 512 tokens (v2.0), 576 (v2.1 candidate) |
+| Context | 576 tokens (v2.1) |
 | Pretraining | Masked language modelling on the SFT layout, random init, ~41M tokens |
 | Fine-tuning | Multi-task SFT, family-balanced, dev-selected checkpoint |
 | Inputs | `(family, goal, state, options)` — text only |
 | Outputs | listwise probabilities, per-option scores, per-slot binary decisions, risk flags, calibrated confidence, abstention |
 | Trained on | 1× Google Colab T4 (16 GB) |
-| Version | 2.0.0 (v2.1 candidate under evaluation) |
+| Version | **2.1.0** |
 
 ## Intended use
 
@@ -31,17 +31,18 @@ classifier.
 
 ## Reliability policy (shipped with the bundle)
 
-| Family | Status | Test metric | Use |
-|---|---|---|---|
-| probability | **supported** | accuracy 0.804 (chance 0.50), ECE 0.033 | human-in-the-loop yes/no verification |
-| abstention | **supported** | accuracy 0.725 (chance 0.50), ECE 0.015 | answerability routing |
-| preference | **supported** | accuracy 0.607 (chance 0.50), ECE 0.020 | pairwise ranking with review |
-| choice | experimental | accuracy 0.280 (chance 0.25) | do not automate |
-| scoring | experimental | pairwise 0.481 (chance 0.50) | do not rank with this head |
-| risk | experimental | AUROC 0.576, macro-F1 0.152 | **never** use as a safety gate |
+| Family | Status | Test metric | Auto-decision coverage @5% error | Use |
+|---|---|---|---|---|
+| probability | **supported** | accuracy 0.829, ECE 0.013 | **28.0%** | human-in-the-loop verification |
+| abstention | **supported** | accuracy 0.738, ECE 0.013 | **44.8%** | answerability routing |
+| preference | **supported (review-only)** | accuracy 0.644, ECE 0.018 | 0.07% | ranking for human review |
+| choice | experimental | accuracy 0.329 (chance 0.25) | 0% | do not automate |
+| scoring | experimental | pairwise 0.536 | — | do not rank |
+| risk | experimental | AUROC 0.696, macro-F1 0.161 | — | **never** a safety gate |
 
-The CLI and `Predictor` return `reliability` and `warnings` so a weak head can
-never be mistaken for a production one.
+`abstained = true` means *do not auto-decide*; the ranked output is still
+returned for human review. The CLI and `Predictor` return `reliability` and
+`warnings` so a weak head cannot be mistaken for a production one.
 
 ## Training data
 
@@ -67,27 +68,27 @@ the corpus.
 
 Held-out test (16,790 rows), calibration fitted on `calib` only:
 
-| Family | Metric | Value |
-|---|---|---|
-| probability | accuracy / ECE | 0.8043 / 0.0330 |
-| abstention | accuracy / ECE | 0.7249 / 0.0154 |
-| preference | accuracy / ECE | 0.6071 / 0.0205 |
-| choice | accuracy / ECE | 0.2797 / 0.0204 |
-| scoring | MAE / Spearman / pairwise | 0.2310 / 0.0442 / 0.4807 |
-| risk | AUROC / macro-F1 | 0.5757 / 0.1517 |
+| Family | Metric | v2.0 | **v2.1** |
+|---|---|---|---|
+| probability | accuracy / ECE | 0.804 / 0.033 | **0.829 / 0.013** |
+| abstention | accuracy / ECE | 0.725 / 0.015 | **0.738 / 0.013** |
+| preference | accuracy / ECE | 0.607 / 0.020 | **0.644 / 0.018** |
+| choice | accuracy / ECE | 0.280 / 0.020 | **0.329 / 0.012** |
+| scoring | MAE / pairwise | 0.231 / 0.481 | 0.234 / **0.536** |
+| risk | AUROC / macro-F1 | 0.576 / 0.152 | **0.696 / 0.161** |
 
-OOD (4,017 rows) tracks in-distribution: probability 0.813, abstention 0.767,
-preference 0.618, choice 0.277, scoring MAE 0.230, risk AUROC 0.591.
+OOD (4,017 rows): probability 0.833, abstention 0.777, preference 0.636,
+choice 0.317, scoring pairwise 0.561, risk AUROC 0.729.
 
-Selective accuracy: abstention threshold 0.881 gives 10.5% coverage at ≤5%
-selective error.
+Per-family abstention thresholds (5% selective-error budget): probability
+0.914, abstention 0.817, preference 0.948, choice 1.01.
 
 ## Limitations
 
-1. **Choice is near chance** (0.280 vs 0.25). The model has not learned enough
+1. **Choice is weak** (0.329 vs 0.25; chance-corrected 0.105). The model has not learned enough
    language/reading for passage-grounded multiple-choice ranking at this scale.
-2. **Scoring is below chance** on pairwise comparison. Do not use it to rank.
-3. **Risk is a weak detector** (AUROC 0.58). It must not be used as a safety
+2. **Scoring is barely above chance** (pairwise 0.536). Do not use it to rank.
+3. **Risk is a weak detector** (AUROC 0.696, macro-F1 0.161). It must not be used as a safety
    gate, moderation filter, or compliance decision.
 4. **Knowledge ceiling.** 49.6M parameters trained from scratch on one T4
    cannot match a pretrained encoder or a generative model on world knowledge.

@@ -140,21 +140,23 @@ risk category has positives, **0** document groups straddle splits, and **0**
 test passages overlap train (the v1 leak was 88.7% on choice and 99.2% on
 abstention).
 
-Held-out test results (49.6M params, from scratch):
+Held-out test results, v2.1 (49.6M params, from scratch):
 
-| Family | Metric | Value | Chance |
+| Family | Metric | v2.1 | Chance |
 |---|---|---|---|
-| probability | accuracy | **0.804** | 0.50 |
-| abstention | accuracy | **0.725** | 0.50 |
-| preference | accuracy | **0.607** | 0.50 |
-| choice | accuracy | 0.280 | 0.25 |
-| scoring | pairwise | 0.481 | 0.50 |
-| risk | AUROC | 0.576 | 0.50 |
+| probability | accuracy | **0.829** | 0.50 |
+| abstention | accuracy | **0.738** | 0.50 |
+| preference | accuracy | **0.644** | 0.50 |
+| choice | accuracy | 0.329 | 0.25 |
+| scoring | pairwise | 0.536 | 0.50 |
+| risk | AUROC | 0.696 | 0.50 |
 
-Top-label ECE is **0.015–0.033** for the four listwise families after
-calibration. The model is a usable calibrated binary/preference layer today;
-choice, scoring and risk are **not** enterprise-ready. **>90% overall is not
-achieved.** Full numbers and next steps: [`docs/V2_FINAL_REPORT.md`](docs/V2_FINAL_REPORT.md). The
+Top-label ECE is **0.012–0.018** for the four listwise families after
+calibration. Probability and abstention are usable for human-in-the-loop
+automation (28% and 45% auto-decision coverage at a 5% error budget);
+preference is review-only (0.1% coverage). Choice, scoring and risk remain
+**experimental**. **>90% overall is not achieved.**
+Full numbers and next steps: [`docs/V2_FINAL_REPORT.md`](docs/V2_FINAL_REPORT.md). The
 previous "0.788 accuracy" belonged to v1 and was an artifact of a data bug
 (gold always in option slot 0); it has been removed with the v1 code.
 

@@ -1,118 +1,117 @@
 # RAPPORT v2 — final run report
 
-Run: `final-run` on one Colab T4 (16 GB), Dec 2026.
-Code: `7786f68` (audited v2). Corpus: 206,461 rows, document-disjoint splits.
-Model: 49,637,382 parameters, trained from scratch (own tokenizer + own MLM).
+Current version: **v2.1** (improved fine-tune). Baseline: v2.0.
+Hardware: 1× Google Colab T4 (16 GB). No pretrained weights.
+Code: `9350003`. Model: 49,637,382 parameters, from scratch.
 
-## Artifacts
+## What ran
 
-| Artifact | Path |
-|---|---|
-| MLM checkpoint | `runs/v2/pretrain.pt` (2,500 optimizer steps, final loss 3.56) |
-| SFT best checkpoint | `runs/v2/sft/best.pt` (dev-selected, step 1000) |
-| Test + OOD report | `runs/v2/report/report.json`, `ood_report.json` |
-| Calibration map | `runs/v2/report/calibration.json` |
-| Deployable bundle | `runs/v2/bundle/` (safetensors + tokenizer + calibration) |
+| Stage | v2.0 | v2.1 |
+|---|---|---|
+| Tokenizer | 16k BPE from scratch | same |
+| MLM pretraining | 2,500 micro-batches (~41M tokens), loss 3.56 | same checkpoint |
+| SFT data | 60k balanced subset | **full 144,397 train**, 1 epoch |
+| SFT context | 512 | **576** |
+| Loss weighting | equal | **choice ×2.0, scoring ×1.5, risk ×1.5** |
+| Checkpoint selection | dev macro score | dev macro score, best 0.3466 |
+| Calibration | pooled abstention threshold | **per-family thresholds** |
+| Export | bundle | `bundle_v21` |
 
 ## Test results (16,790 held-out rows)
 
-| Family | Metric | Value | Chance / baseline |
-|---|---|---|---|
-| choice | accuracy | **0.2797** | 0.25 |
-| choice | chance-corrected | 0.0396 | 0 |
-| preference | accuracy | **0.6071** | 0.50 |
-| preference | chance-corrected | 0.2143 | 0 |
-| probability | accuracy | **0.8043** | 0.50 |
-| probability | chance-corrected | 0.6086 | 0 |
-| abstention | accuracy | **0.7249** | 0.50 |
-| abstention | chance-corrected | 0.4498 | 0 |
-| scoring | MAE | **0.2310** | row-mean ≈ 0.238 |
-| scoring | normalized MAE | 0.0303 | 0 |
-| scoring | Spearman | 0.0442 | 0 |
-| scoring | pairwise accuracy | **0.4807** | 0.50 |
-| risk | AUROC macro | **0.5757** | 0.50 |
-| risk | AP macro | 0.1146 | base rate |
-| risk | macro-F1 @0.5 | 0.1517 | — |
-| risk | balanced accuracy | 0.5000 | 0.50 |
+| Family | Metric | v2.0 | **v2.1** | Chance |
+|---|---|---|---|---|
+| probability | accuracy | 0.8043 | **0.8288** | 0.50 |
+| probability | ECE (calibrated) | 0.0330 | **0.0131** | — |
+| abstention | accuracy | 0.7249 | **0.7384** | 0.50 |
+| abstention | ECE (calibrated) | 0.0154 | **0.0133** | — |
+| preference | accuracy | 0.6071 | **0.6444** | 0.50 |
+| preference | ECE (calibrated) | 0.0205 | **0.0181** | — |
+| choice | accuracy | 0.2797 | **0.3289** | 0.25 |
+| choice | chance-corrected | 0.0396 | **0.1053** | 0 |
+| scoring | pairwise | 0.4807 | **0.5361** | 0.50 |
+| scoring | Spearman | 0.0442 | **0.1362** | 0 |
+| scoring | MAE | 0.2310 | 0.2336 | — |
+| risk | AUROC macro | 0.5757 | **0.6956** | 0.50 |
+| risk | macro-F1 | 0.1517 | **0.1612** | — |
 
-### Calibration (fitted on `calib`, measured on test)
+Every family is now above its chance floor on test. The weak families improved
+the most: choice +4.9 points, scoring pairwise +5.5, risk AUROC +12.0.
 
-| Family | ECE before | ECE after | Temperature |
-|---|---|---|---|
-| choice | 0.0324 | **0.0204** | 2.10 |
-| preference | 0.0397 | **0.0205** | 1.55 |
-| probability | 0.0286 | **0.0330** | 1.08 |
-| abstention | 0.0395 | **0.0154** | 0.77 |
+## Calibration and selective prediction (v2.1)
 
-Top-label ECE ≤ 0.05 holds for all four listwise families. Risk binary
-temperature hit the 5.0 clamp; risk calibration is **not** acceptable.
+Per-family temperatures: choice 1.72, preference 1.38, probability 1.17,
+abstention 2.08. Top-label ECE after calibration: **0.012–0.018**.
 
-Selective prediction: abstention threshold 0.881, coverage at ≤5% selective
-error = **10.5%**. That is a low coverage; the confidence ranking is weak.
+Per-family abstention thresholds at a strict ≤5% selective error:
 
-## OOD results (document-disjoint, 4,017 rows)
-
-| Family | Metric | Value |
+| Family | Threshold | Auto-decision coverage |
 |---|---|---|
-| choice | accuracy | 0.2768 |
-| preference | accuracy | 0.6184 |
-| probability | accuracy | 0.8125 |
-| abstention | accuracy | 0.7674 |
-| scoring | MAE | 0.2298 |
-| risk | AUROC macro | 0.5908 |
+| probability | 0.914 | **28.0%** |
+| abstention | 0.817 | **44.8%** |
+| preference | 0.948 | **0.07%** (review-only) |
+| choice | 1.01 | 0% (always review) |
 
-OOD tracks in-distribution closely (no major drop), so the corpus split is not
-hiding distribution-shift failure. The weakness is capability, not shift.
+`abstained = true` means *do not auto-decide*; the ranked output is still
+returned for human review. Preference is therefore a decision-support head, not
+an autonomous one.
+
+Risk calibration still fails (binary temperature hits the 5.0 clamp); risk
+remains **experimental** and must never be an automated safety gate.
+
+## OOD (document-disjoint, 4,017 rows)
+
+| Family | Metric | v2.1 |
+|---|---|---|
+| probability | accuracy | 0.8328 |
+| abstention | accuracy | 0.7773 |
+| preference | accuracy | 0.6360 |
+| choice | accuracy | 0.3166 |
+| scoring | pairwise | 0.5606 |
+| risk | AUROC | 0.7294 |
+
+OOD tracks in-distribution; the remaining gap is capability, not distribution
+shift.
 
 ## Acceptance gates
 
 | Gate | Result |
 |---|---|
-| Every family above chance on test | **FAIL** — choice 0.2797 vs 0.25 is marginal; scoring pairwise 0.4807 is below chance; risk balanced accuracy 0.5 is chance |
-| Test ECE ≤ 0.05 (listwise) | **PASS** (0.015–0.033) |
-| Risk thresholds fail-closed | **PASS** (calibrated thresholds 0.831–0.836; F1 at thresholds 0.076) |
-| Exported bundle reproduces encoding | **PASS** (bundle loads; deterministic smoke prediction) |
-| No fabricated / constant labels | **PASS** (corpus audit + tests) |
+| Every family above chance | **PASS** (choice 0.329, scoring 0.536, risk balanced 0.537) |
+| Listwise ECE ≤ 0.05 after calibration | **PASS** (0.012–0.018) |
+| Risk thresholds fail-closed | **PASS** (per-category thresholds fitted) |
+| Export reproduces training encoding | **PASS** |
+| No fabricated / constant labels | **PASS** |
+| Enterprise-ready choice/scoring/risk | **FAIL** — still weak |
 
 ## Verdict
 
-**The pipeline works; the model is only partially useful.**
+**v2.1 is a materially better model, but the supported scope is unchanged.**
 
-- **Usable now:** calibrated binary decisions — `probability` (0.80),
-  `abstention` (0.72), and `preference` (0.61). These are real, above-chance,
-  calibrated signals and can drive a human-in-the-loop routing layer.
-- **Not usable:** `choice` (0.28 vs 0.25), `scoring` (pairwise 0.48), `risk`
-  (AUROC 0.58, macro-F1 0.15). These families need more capability, not a
-  threshold tweak.
-- **>90% overall is not achieved and is not realistic** for a 49.6M model
-  trained from scratch on 41M pretraining tokens + 60k SFT rows on one T4.
-  The v1 "0.788" number was a data artifact and is gone.
+- **Supported (decision support):** probability (0.829), abstention (0.738),
+  preference (0.644, review-only).
+- **Experimental:** choice (0.329), scoring (pairwise 0.536), risk (AUROC 0.696,
+  macro-F1 0.161). Do not automate.
+- **>90% overall: not achieved.** A 49.6M model trained from scratch on ~41M
+  pretraining tokens + 144k SFT rows on one T4 is the binding constraint.
 
-## Why the remaining families are weak
+## Artifacts
 
-1. **Choice** is passage-grounded reading comprehension (MMLU auxiliary_train
-   is RACE/ARC-style). A 49.6M encoder with ~1.3 epochs of MLM has not learned
-   enough language/reading to rank four options reliably. It beats chance by
-   only ~3 points.
-2. **Scoring** is a 5-level ordinal task with only ~12.7k train rows. CORAL
-   removed the regression-to-the-mean failure mode, but the signal is still
-   below pairwise chance on test.
-3. **Risk** is 8-label multi-label safety with ~2.3k positives in dev and a
-   long-tail taxonomy. AUROC 0.58 is a weak detector and should not be shipped
-   as a safety gate.
+```
+runs/v2/pretrain.pt                 MLM (loss 3.56)
+runs/v2/sft_v21/best.pt             v2.1 dev-selected checkpoint (score 0.3466)
+runs/v2/report_v21b/report.json     final test metrics + per-family thresholds
+runs/v2/report_v21b/ood_report.json OOD metrics
+runs/v2/report_v21b/calibration.json
+runs/v2/bundle_v21/                 deployable bundle (weights, tokenizer, calibration, policy)
+```
 
-## What would move the needle
+## What would move the needle further
 
-1. **More from-scratch pretraining.** 41M tokens is ~1.3 epochs of the corpus.
-   A 3–5× larger MLM budget (plus Wikipedia/Books) is the cheapest real gain
-   for choice.
-2. **Longer context for choice.** Test truncation still occurs at 512; a
-   per-family 768/1024 budget for choice would preserve more of the passage.
-3. **Scoring data.** More real responses per prompt and per-attribute targets;
-   pairwise/listwise supervision rather than a two-response contrast.
-4. **Risk data.** More balanced positives per category and a human-audited
-   gold slice; do not ship the current detector.
-5. **Capacity.** If the target is genuinely >90%, a 49M from-scratch model on
-   one T4 is the bottleneck; that requires a larger model and substantially
-   more compute/data (or a matched pretrained encoder, which this project
-   deliberately does not use).
+1. **3–5× more MLM** (only ~41M tokens so far). Choice is the clearest beneficiary.
+2. **Choice-specific longer context** (768–1024) instead of 576.
+3. **More scoring supervision** (multiple real responses per prompt, per-attribute).
+4. **More balanced risk positives** and a human-audited safety slice.
+5. **Capacity/compute.** If >90% is a hard requirement, this model class on one
+   T4 cannot reach it; that needs a larger model and far more training (or a
+   matched pretrained encoder, which this project deliberately avoids).
