@@ -3,7 +3,7 @@
 Current version: **v2.1** (improved fine-tune). Baseline: v2.0.
 Hardware: 1× Google Colab T4 (16 GB). No pretrained weights.
 Code: `a8d3d18` (hardened). Model: 49,637,382 parameters, from scratch.
-Release artifact: `runs/v2/bundle_v21` (checksummed).
+Release artifact: `runs/v2/bundle_v21` (regenerate with `export` to attach `SHA256SUMS`).
 
 ## What ran
 
@@ -104,7 +104,7 @@ runs/v2/sft_v21/best.pt             v2.1 dev-selected checkpoint (score 0.3466)
 runs/v2/report_v21/report.json     final test metrics + per-family thresholds
 runs/v2/report_v21/ood_report.json OOD metrics
 runs/v2/report_v21/calibration.json
-runs/v2/bundle_v21/                release bundle (weights, tokenizer, calibration, policy, SHA256SUMS)
+runs/v2/bundle_v21/                release bundle (weights, tokenizer, calibration, policy; export adds SHA256SUMS)
 ```
 
 ## Post-v2.1 hardening (no retraining required)
