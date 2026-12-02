@@ -125,15 +125,28 @@ docs/              architecture and root-cause analysis
 
 ## Status (honest)
 
-The v2 pipeline is **implemented, audited and smoke-tested end to end** on CPU
-(tokenizer → MLM → SFT → calibrated evaluation). The corrected corpus is
-**206,461 rows**: train 144,397 / dev 20,726 / calib 20,531 / test 16,790 /
-OOD 4,017. Labels are balanced (choice gold uniform, preference 14,111/13,884,
-probability 11,979/11,919, abstention 13,981/14,017), every risk category has
-positives, **0** document groups straddle splits, and **0** test passages
-overlap train (the v1 leak was 88.7% on choice and 99.2% on abstention). The
-GPU training run is the next step, so this repository still makes **no
-accuracy claim**. The
+The v2 pipeline is **implemented, audited, trained and evaluated** end to end
+on one T4. The corrected corpus is **206,461 rows**: train 144,397 / dev
+20,726 / calib 20,531 / test 16,790 / OOD 4,017. Labels are balanced, every
+risk category has positives, **0** document groups straddle splits, and **0**
+test passages overlap train (the v1 leak was 88.7% on choice and 99.2% on
+abstention).
+
+Held-out test results (49.6M params, from scratch):
+
+| Family | Metric | Value | Chance |
+|---|---|---|---|
+| probability | accuracy | **0.804** | 0.50 |
+| abstention | accuracy | **0.725** | 0.50 |
+| preference | accuracy | **0.607** | 0.50 |
+| choice | accuracy | 0.280 | 0.25 |
+| scoring | pairwise | 0.481 | 0.50 |
+| risk | AUROC | 0.576 | 0.50 |
+
+Top-label ECE is **0.015–0.033** for the four listwise families after
+calibration. The model is a usable calibrated binary/preference layer today;
+choice, scoring and risk are **not** enterprise-ready. **>90% overall is not
+achieved.** Full numbers and next steps: [`docs/V2_FINAL_REPORT.md`](docs/V2_FINAL_REPORT.md). The
 previous "0.788 accuracy" belonged to v1 and was an artifact of a data bug
 (gold always in option slot 0); it has been removed with the v1 code.
 
