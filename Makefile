@@ -1,42 +1,54 @@
-# RAPPORT pipeline entry points. Every stage except `probe` delegates to
-# `python -m scripts.e2e --stage <name>` (data = acquire+clean+adapt).
-# Use `make e2e` for the whole pipeline; `make e2e config=...` selects a config.
-#
-# `config=<path>` passes --config through, e.g.:
-#   make train config=configs/experiments/starter.yaml
-PYTHON ?= $(shell command -v python 2>/dev/null || command -v python3)
-config ?=
-STAGE_ARGS = $(if $(config),--config $(config),)
+# RAPPORT v2 pipeline. Each target maps to one script under scripts/v2.
+PYTHON ?= python
+DATA ?= data/v2
+TOKENIZER ?= artifacts/v2/tokenizer
+RUNS ?= runs/v2
+PER_FAMILY ?= 40000
+VOCAB ?= 16384
+STEPS ?= 20000
+EPOCHS ?= 3
 
-.PHONY: probe data split train calibrate report export bench e2e
+.PHONY: help install test corpus tokenizer pretrain train eval all clean
 
-# Inline probe, no extra module: re-verifies the runtime facts the T4 run
-# depends on (capability, VRAM, SDPA backends, torch/CUDA builds), prints
-# them, and records the resolved values in artifacts/run-manifest.json.
-# Degrades gracefully to CPU when CUDA is absent (CI, local dev).
-probe:
-	@$(PYTHON) -c "import json, os, platform, datetime; import torch; cuda = torch.cuda.is_available(); p = torch.cuda.get_device_properties(0) if cuda else None; cap = torch.cuda.get_device_capability(0) if cuda else None; q = torch.backends.cuda; pick = lambda n, old: getattr(q, n, None) or getattr(q, old, None); sdpa = {k: (bool(f()) if f else None) for k, f in {'flash': pick('flash_sdp_enabled', 'sdp_flash_attention_enabled'), 'mem_efficient': pick('mem_efficient_sdp_enabled', 'sdp_mem_efficient_attention_enabled'), 'math': pick('math_sdp_enabled', 'sdp_math_attention_enabled'), 'cudnn': getattr(q, 'cudnn_sdp_enabled', None)}.items()}; print('cuda_available:', cuda); print('device_name:', torch.cuda.get_device_name(0) if cuda else 'cpu'); print('compute_capability:', cap); print('total_vram_gb:', round(p.total_memory / 1024**3, 2) if p else 'n/a'); [print('sdpa_%s_attention:' % k, v) for k, v in sdpa.items()]; print('torch_version:', torch.__version__); print('cuda_version:', torch.version.cuda); os.makedirs('artifacts', exist_ok=True); json.dump({'timestamp_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'cuda_available': cuda, 'device_name': torch.cuda.get_device_name(0) if cuda else None, 'compute_capability': list(cap) if cap else None, 'total_vram_bytes': p.total_memory if p else None, 'total_vram_gb': round(p.total_memory / 1024**3, 2) if p else None, 'sdpa_backends': sdpa, 'torch_version': torch.__version__, 'cuda_version': torch.version.cuda, 'python_version': platform.python_version()}, open('artifacts/run-manifest.json', 'w'), indent=2); print('run manifest written: artifacts/run-manifest.json')"
+help:
+	@echo "RAPPORT v2 targets:"
+	@echo "  make install    pip install -e .[dev]"
+	@echo "  make test       run the v2 unit suite"
+	@echo "  make corpus     build data/v2 from permissive sources"
+	@echo "  make tokenizer  train the byte-level BPE tokenizer"
+	@echo "  make pretrain   masked-language-model pretraining (from random init)"
+	@echo "  make train      multi-task supervised fine-tuning (dev selection)"
+	@echo "  make eval       held-out evaluation + calibration"
+	@echo "  make all        corpus -> tokenizer -> pretrain -> train -> eval"
+	@echo ""
+	@echo "Overrides: DATA=... TOKENIZER=... RUNS=... PER_FAMILY=... STEPS=... EPOCHS=..."
 
-data:
-	@$(PYTHON) -m scripts.e2e --stage data $(STAGE_ARGS)
+install:
+	$(PYTHON) -m pip install -e .[dev]
 
-split:
-	@$(PYTHON) -m scripts.e2e --stage split $(STAGE_ARGS)
+test:
+	$(PYTHON) -m pytest tests/v2 -q
+
+corpus:
+	$(PYTHON) -m scripts.v2.build_corpus --out $(DATA) --per-family $(PER_FAMILY)
+
+tokenizer:
+	$(PYTHON) -m scripts.v2.train_tokenizer --data $(DATA)/train.parquet \
+		--out $(TOKENIZER) --vocab-size $(VOCAB)
+
+pretrain:
+	$(PYTHON) -m scripts.v2.pretrain_mlm --data $(DATA)/train.parquet \
+		--tokenizer $(TOKENIZER) --out $(RUNS)/pretrain.pt --steps $(STEPS)
 
 train:
-	@$(PYTHON) -m scripts.e2e --stage train $(STAGE_ARGS)
+	$(PYTHON) -m scripts.v2.train_sft --data-dir $(DATA) --tokenizer $(TOKENIZER) \
+		--init $(RUNS)/pretrain.pt --out $(RUNS)/sft --epochs $(EPOCHS)
 
-calibrate:
-	@$(PYTHON) -m scripts.e2e --stage calibrate $(STAGE_ARGS)
+eval:
+	$(PYTHON) -m scripts.v2.evaluate --data-dir $(DATA) --tokenizer $(TOKENIZER) \
+		--checkpoint $(RUNS)/sft/best.pt --out $(RUNS)/report
 
-report:
-	@$(PYTHON) -m scripts.e2e --stage report $(STAGE_ARGS)
+all: corpus tokenizer pretrain train eval
 
-export:
-	@$(PYTHON) -m scripts.e2e --stage export $(STAGE_ARGS)
-
-bench:
-	@$(PYTHON) -m scripts.e2e --stage bench $(STAGE_ARGS)
-
-e2e:
-	@$(PYTHON) -m scripts.e2e --stage e2e $(STAGE_ARGS)
+clean:
+	rm -rf $(RUNS) $(TOKENIZER) .pytest_cache

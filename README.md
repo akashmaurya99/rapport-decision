@@ -1,85 +1,106 @@
-# RAPPORT
+# RAPPORT v2
 
-RAPPORT is a compact, non-autoregressive decision model. It reads a bounded
-decision state plus a variable set of candidate options and returns a choice,
-per-option scores, a calibrated probability, a confidence estimate, an
-abstention decision and a risk vector — in one forward pass, with no
-generated text.
+RAPPORT is a **from-scratch, non-autoregressive decision model**. It reads a
+state (context, passage, conversation, or document) plus a set of candidate
+options and returns, in one forward pass:
 
-It is a bounded decision model, not a general assistant, and it is not aimed
-at frontier-LLM parity.
+- a **listwise choice** over the options,
+- a **score** in `[0, 1]` per option,
+- a **binary decision** per option slot (`noul` / risk category),
+- a **calibrated confidence**.
 
-## Status
+No text is generated. No pretrained weights are used: the tokenizer, the
+language-model pretraining and the supervised model are all trained here.
 
-**Implemented and verified; controlled training not yet run.** The architecture
-contract and task plan live under [`.archgen/rapport/`](.archgen/rapport/)
-(read `architecture.yaml` for the module contract and `tasks.yaml` for the
-phases and waves). All modules and the end-to-end runner are present. The unit
-suite is green and the synthetic starter smoke passes end to end; no real
-115.6k training or T4 latency/VRAM measurement has been performed in this
-repository. Acceptance verdicts fail closed: with no real measured evidence
-the acceptance command exits non-zero, by design.
+This repository was rebuilt from the root. The v1 marker/cosine model is gone;
+it is preserved only as the `v1-final` git tag. See
+[`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md) for the full design and the
+verified root-cause table for why v1 failed.
 
-Known limits, stated rather than hidden:
+## Architecture
 
-* The trunk trains **from scratch** (`init: scratch`); no pretrained-trunk
-  loader exists, so the A1 init comparison is not executable.
-* Mixture ordering is the deterministic **fingerprint order**; the curriculum
-  ordering arm (A7) is not implemented.
-* The runner **refuses** any experiment knob it cannot honor instead of
-  ignoring it, and reports declared-but-unexecuted alternates in its output.
-* FP16 ONNX conversion is refused when the converter produces an invalid
-  graph (it does on the current ONNX build); FP32 export and the INT8 gate
-  remain available.
+```
+[CLS] <task:choice> [GOAL] … [STATE] … [SEP]
+      [OPT] option₁ [DEC] [OPT] option₂ [DEC] …
+```
 
-## Layout
-
-- `src/` — production code (source root). Feature modules live directly under
-  it (`src/config`, `src/model`, ...); `src/rapport/` carries the importable
-  distribution package and its version.
-- `tests/unit/` — unit tests mirroring `src/` (sibling of the source tree).
-- `.archgen/rapport/` — plan, architecture contract, PRD and per-task notes.
+- **One bidirectional pass.** The `[DEC]` decision slot comes **after** each
+  option, so its hidden state has actually read the option (Laya pattern).
+- 12 pre-RMSNorm blocks, d=512, 8 heads, SwiGLU 1408, RoPE, **~48M params**.
+- Typed heads on `[DEC]`: listwise logit, score, binary logit.
+- Typed head on `[CLS]`: confidence.
+- Risk is eight declared category names scored as independent slots — no
+  hashed category table.
 
 ## Quickstart
 
-```sh
-python -m pip install -e '.[dev]' -c requirements.lock  # install pinned env
-python -c 'import rapport; print(rapport.__version__)'
-make probe                        # capability, VRAM, SDPA backends
-make e2e                          # full pipeline via scripts.e2e
+```bash
+python -m pip install -e .[dev]
+
+# 1. Corpus (permissive sources only; see the table below)
+python -m scripts.v2.build_corpus --out data/v2 --per-family 40000
+
+# 2. Own tokenizer (byte-level BPE, 16k)
+python -m scripts.v2.train_tokenizer \
+  --data data/v2/train.parquet --out artifacts/v2/tokenizer --vocab-size 16384
+
+# 3. Own MLM pretraining (random init; this is not a pretrained model)
+python -m scripts.v2.pretrain_mlm \
+  --data data/v2/train.parquet --tokenizer artifacts/v2/tokenizer \
+  --out runs/v2/pretrain.pt --steps 20000 --batch 16 --seq 512
+
+# 4. Multi-task fine-tune (dev-based checkpoint selection)
+python -m scripts.v2.train_sft \
+  --data-dir data/v2 --tokenizer artifacts/v2/tokenizer \
+  --init runs/v2/pretrain.pt --out runs/v2/sft --epochs 3
+
+# 5. Held-out evaluation + calibration (fitted on dev only)
+python -m scripts.v2.evaluate \
+  --data-dir data/v2 --tokenizer artifacts/v2/tokenizer \
+  --checkpoint runs/v2/sft/best.pt --out runs/v2/report
 ```
 
-The installed distribution exposes `src.*` plus `rapport`; the mixture presets
-ship as package data, so `load_preset("starter")` works from a built wheel.
+`make help` lists the same stages.
 
-`make probe` re-verifies the runtime facts the T4 run depends on — CUDA
-availability, device name, compute capability, total VRAM, SDPA backends
-(flash / mem-efficient / math / cuDNN), plus the torch, CUDA and Python
-builds — prints them, and writes the resolved values to
-`artifacts/run-manifest.json`. It degrades gracefully on CPU-only machines
-(e.g. CI). The per-run manifest with git sha, config hash and data
-fingerprint is written by the config module (TASK-01); `make probe` provides
-the hardware half of FR-CONFIG-02 that both compare against.
+## Data sources (permissive only)
 
-Other pipeline entry points (`data`, `split`, `train`, `calibrate`, `report`,
-`export`, `bench`, `e2e`) delegate to `python -m scripts.e2e --stage <name>`
-(`data` aliases the acquire+clean+adapt chain). Pass a config with
-`make train config=configs/experiments/starter.yaml`. Use `--starter` for the
-fast smoke path and `--acceptance` for honest fail-closed acceptance reporting;
-synthetic evidence never produces real acceptance passes. Shared settings can
-be overridden with the documented `RAPPORT_*` environment variables (CLI
-`--seed` wins over `RAPPORT_SEED`, which wins over the config's first seed).
+| Family | Source | License | Label |
+|---|---|---|---|
+| choice | `cais/mmlu` auxiliary_train | MIT | real gold option |
+| preference | `Anthropic/hh-rlhf` | MIT | real chosen/rejected (full text) |
+| scoring | `nvidia/HelpSteer2` | CC-BY-4.0 | real 0–4 Likert per attribute |
+| probability | `fever/fever` | CC-BY-SA-3.0 | real SUPPORTS/REFUTES |
+| abstention | `rajpurkar/squad_v2` | CC-BY-SA-4.0 | real `is_impossible` |
+| risk | `nvidia/Aegis-AI-Content-Safety-Dataset-2.0` | CC-BY-4.0 | real category names |
 
-Training data is bound from the **train split only**; dev/test/OOD rows can
-never enter optimization, and every declared source must be explicitly
-admitted by its acquisition manifest before a mixture can be built.
+Excluded by construction: AbstentionBench, Nectar, SciQ, PKU-SafeRLHF,
+BeaverTails, ToxicChat, SciFact, RACE — non-commercial or unclear provenance.
 
-## Development
+The builder enforces: question appears once; no character clipping (the
+encoder budget preserves the tail); options shuffled with label remap; dedup
+before splitting; group-disjoint source-aware splits; no post-hoc 13-gram
+quarantine; `(state, options)` cannot carry two labels; risk categories map
+through one declared table.
 
-```sh
-ruff check .   # lint
-mypy src       # typecheck
-pytest -q      # unit tests
+## Layout
+
+```
+src/v2/            production model, tokenizer, data, losses, metrics, calibration
+scripts/v2/        corpus builder, tokenizer, MLM pretrain, SFT, evaluation
+tests/v2/          unit tests for every v2 module
+configs/v2/        recorded training recipe
+docs/              architecture and root-cause analysis
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint, typecheck and pytest on push.
+## Status (honest)
+
+The v2 pipeline is **implemented and smoke-tested end to end** on CPU
+(tokenizer → MLM → SFT → calibrated evaluation). It has **not yet been trained
+on the real corpus**, so this repository makes **no accuracy claim**. The
+previous "0.788 accuracy" belonged to v1 and was an artifact of a data bug
+(gold always in option slot 0); it has been removed with the v1 code.
+
+Acceptance gates for a trained checkpoint are in
+[`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md) §10: every family above its
+chance floor, test ECE ≤ 0.05 with calibration fitted on dev only, and an
+exported bundle that reproduces the training-time encoding exactly.

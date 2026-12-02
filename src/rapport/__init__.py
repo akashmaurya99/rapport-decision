@@ -1,10 +1,7 @@
-"""RAPPORT distribution package.
+"""RAPPORT distribution package (version carrier).
 
-RAPPORT is a compact, non-autoregressive decision model. This package is the
-importable version carrier for the distribution (``import rapport``); the
-implementation modules live directly under the ``src/`` source root
-(``src/config``, ``src/model``, ...) per the architecture contract in
-``.archgen/rapport/architecture.yaml``.
+RAPPORT is a from-scratch, non-autoregressive decision model. The
+implementation lives under ``src.v2``.
 """
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"

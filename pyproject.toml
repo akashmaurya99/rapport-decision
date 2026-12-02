@@ -1,77 +1,36 @@
-# Packaging for RAPPORT. Keep `version` in sync with `src/rapport/__init__.py`.
-#
-# Dependencies are pinned in requirements.lock (generated from the validated
-# dev venv). Install reproducibly with:
-#   python -m pip install -c requirements.lock -e .[dev]
-# The constraints file is authoritative for CI; this [project].dependencies
-# list stays unpinned for humans installing the package directly.
+# Packaging for RAPPORT v2. Keep `version` in sync with `src/rapport/__init__.py`.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "rapport"
-version = "0.1.0"
-description = "RAPPORT — a compact, non-autoregressive decision model"
+version = "2.0.0"
+description = "RAPPORT v2 — a from-scratch, non-autoregressive decision model"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "torch",
-  "transformers",
-  "datasets",
-  "onnx",
-  "onnxruntime",
-  "scikit-learn",
-  "pyyaml",
-  "tqdm",
-  "psutil",
-  "numpy",
+  "torch>=2.4",
+  "tokenizers>=0.20",
+  "datasets>=3.0",
+  "pyarrow>=15",
+  "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
-dev = [
-  "pytest",
-  "ruff",
-  "mypy",
-]
+dev = ["pytest", "ruff", "mypy"]
 
-# All production code imports `src.*`; the old flat layout exposed top-level
-# `config`, `model`, `data`, ... packages which do not exist at runtime. We
-# expose exactly the `src` package tree plus the public `rapport` package.
-# Namespace subpackages (no __init__.py) are listed explicitly so nothing is
-# discovered by accident; add new src subpackages here when they are created.
+# Production code lives under `src/v2`. `rapport` is the importable
+# distribution package and carries the version only.
 [tool.setuptools]
 package-dir = { "" = ".", "src" = "src", "rapport" = "src/rapport" }
 packages = [
   "rapport",
   "src",
-  "src.calibration",
-  "src.config",
-  "src.data",
-  "src.data.acquire",
-  "src.data.adapters",
-  "src.data.clean",
-  "src.data.core",
-  "src.data.mixture",
-  "src.data.mixture.presets",
-  "src.data.splits",
-  "src.distill",
-  "src.evaluation",
-  "src.inference",
-  "src.model",
-  "src.model.core",
-  "src.model.head",
-  "src.ops",
-  "src.rapport",
-  "src.tokenization",
-  "src.training",
-  "src.training.core",
-  "src.training.multitask",
   "src.v2",
+  "scripts",
+  "scripts.v2",
 ]
-
-[tool.setuptools.package-data]
-"src.data.mixture.presets" = ["*.yaml"]
 
 [tool.ruff]
 line-length = 100

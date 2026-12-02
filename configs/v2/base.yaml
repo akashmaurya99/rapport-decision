@@ -1,0 +1,55 @@
+# RAPPORT v2 recorded recipe.
+#
+# These are the values used for the reference run. The scripts take the same
+# values as CLI flags; the dataclass defaults live in `src/v2/config.py`.
+# Nothing here is a pretrained weight: the tokenizer and the MLM stage are
+# trained from scratch on the corpus.
+
+model:
+  vocab_size: 16384        # read back from tokenizer.json at training time
+  d_model: 512
+  n_layers: 12
+  n_heads: 8
+  ffn_hidden: 1408
+  max_len: 768
+  dropout: 0.1
+  parameters_estimate: 48000000
+
+stages:
+  corpus:
+    script: scripts.v2.build_corpus
+    per_family: 40000
+    seed: 20261202
+    split: "group-disjoint 80/10/10, source-aware OOD"
+  tokenizer:
+    script: scripts.v2.train_tokenizer
+    algorithm: byte-level-bpe
+    vocab_size: 16384
+    specials: ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "[GOAL]", "[STATE]", "[OPT]", "[DEC]"]
+  pretrain:
+    script: scripts.v2.pretrain_mlm
+    objective: masked-language-model
+    mask_rate: 0.15
+    replacement: "80% [MASK] / 10% random / 10% keep"
+    seq_len: 512
+    batch: 16
+    grad_accum: 4
+    lr: 3.0e-4
+    steps: 20000
+  sft:
+    script: scripts.v2.train_sft
+    epochs: 3
+    batch: 16
+    grad_accum: 4
+    lr: 3.0e-4
+    head_lr: 1.0e-3
+    weight_decay: 0.01
+    warmup: 300
+    eval_every: 500
+    patience: 3
+    selection: "dev macro score (chance-corrected)"
+  calibration:
+    script: scripts.v2.evaluate
+    temperature: "per family, fitted on dev"
+    risk_thresholds: "per category, FPR <= 0.05 on dev"
+    abstention: "coverage curve on dev"

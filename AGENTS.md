@@ -26,3 +26,14 @@ Rules of the road:
 | rapport | done | 2026-11-20 |
 <!-- archgen:features:end -->
 <!-- archgen:end -->
+
+## RAPPORT v2 (current codebase)
+
+- Implementation: `src/v2/` (model, tokenizer, data, losses, metrics, calibration).
+- Pipeline: `scripts/v2/` (corpus, tokenizer, MLM pretraining, SFT, evaluation).
+- Tests: `tests/v2/`. Run `make test`.
+- Design and root-cause analysis: `docs/V2_ARCHITECTURE.md`.
+- No pretrained weights. The tokenizer and the MLM stage are trained from
+  scratch on the project corpus.
+- The v1 marker/cosine implementation is removed; it is preserved only as the
+  `v1-final` git tag. Do not reintroduce it.
