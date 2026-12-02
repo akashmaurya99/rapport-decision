@@ -108,20 +108,23 @@ def mlm_mask(
     """Mask content tokens only; markers and `[DEC]` stay visible."""
     masked = ids.clone()
     labels = ids.clone()
+    # The generator is CPU-owned; draw on CPU and move the mask to the token
+    # device. (On CUDA, mixing a CPU generator with a CUDA tensor raises.)
     content = ids >= NUM_SPECIALS
-    selected = torch.bernoulli(torch.full(ids.shape, rate), generator=generator).bool()
+    selected = torch.bernoulli(torch.full(ids.shape, rate), generator=generator).bool().to(ids.device)
     selected &= content
     labels[~selected] = -100
     if not selected.any():
         return masked, labels
-    draw = torch.rand(ids.shape, generator=generator)
+    draw = torch.rand(ids.shape, generator=generator).to(ids.device)
     replace = selected & (draw < 0.8)
     random_slot = selected & (draw >= 0.8) & (draw < 0.9)
     masked[replace] = mask_id
     if random_slot.any():
-        masked[random_slot] = torch.randint(
+        random_ids = torch.randint(
             NUM_SPECIALS, vocab_size, (int(random_slot.sum()),), generator=generator
-        )
+        ).to(ids.device)
+        masked[random_slot] = random_ids
     return masked, labels
 
 
