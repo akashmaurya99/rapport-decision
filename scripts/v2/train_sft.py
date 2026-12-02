@@ -159,6 +159,11 @@ def main() -> None:
     parser.add_argument("--device", default="")
     parser.add_argument("--resume", default="auto")
     parser.add_argument("--seed", type=int, default=13)
+    parser.add_argument(
+        "--family-weights",
+        default="",
+        help='comma list, e.g. "choice=2.0,scoring=1.5,risk=1.5"',
+    )
     args = parser.parse_args()
 
     from scripts.v2.common import (
@@ -230,7 +235,16 @@ def main() -> None:
     scaler = torch.amp.GradScaler("cuda") if device.type == "cuda" else None
     pos_weight = risk_pos_weight(train_by_family.get("risk", [])).to(device)
 
-    batcher = FamilyBatcher(train_by_family, args.batch, seed=args.seed)
+    weights = None
+    if args.family_weights:
+        weights = {}
+        for part in args.family_weights.split(","):
+            if not part.strip():
+                continue
+            key, value = part.split("=")
+            weights[key.strip()] = float(value)
+        print(f"[sft] family weights: {weights}")
+    batcher = FamilyBatcher(train_by_family, args.batch, seed=args.seed, weights=weights)
     steps_per_epoch = batcher.steps_per_epoch()
     total_steps = max(1, steps_per_epoch * args.epochs // args.accum)
     print(f"[sft] steps/epoch={steps_per_epoch} total={total_steps}")
