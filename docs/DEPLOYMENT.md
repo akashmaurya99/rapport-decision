@@ -1,0 +1,132 @@
+# Deploying a RAPPORT v2 bundle
+
+## Bundle layout
+
+```
+bundle/
+  model.safetensors     weights (49.6M params)
+  config.json           architecture + schema version + taxonomy
+  tokenizer.json        byte-level BPE (16,384)
+  tokenizer_meta.json   vocab/special-token metadata
+  calibration.json      per-family temperature, risk thresholds, abstention
+  policy.json           per-family reliability status and warnings
+  README.md             load example
+```
+
+Generate it with:
+
+```bash
+python -m scripts.v2.export \
+  --checkpoint runs/v2/sft/best.pt \
+  --tokenizer artifacts/v2/tokenizer \
+  --out runs/v2/bundle \
+  --calibration runs/v2/report/calibration.json
+```
+
+## Load and predict (Python)
+
+```python
+from src.v2.predictor import Predictor, DecisionRequest
+
+model = Predictor.from_bundle("runs/v2/bundle", device="cpu")
+result = model.predict(DecisionRequest(
+    family="probability",
+    goal="Is the claim true?",
+    state="Water boils at 100C at sea level.",
+    options=("the claim is supported", "the claim is contradicted"),
+))
+print(result.as_dict())
+```
+
+`DecisionResult` provides:
+
+| Field | Meaning |
+|---|---|
+| `probabilities` | listwise distribution (listwise families only) |
+| `scores` | per-option score (scoring only) |
+| `binary` | per-slot probability (risk only) |
+| `risk_flags` | calibrated boolean flags (risk only) |
+| `confidence` | calibrated max probability |
+| `abstained` | the calibrated abstention threshold asked for a human |
+| `reliability` | `supported`, `experimental`, or `abstain` |
+| `warnings` | why a head is not production-ready |
+| `truncated` | input exceeded the context budget |
+
+## CLI
+
+```bash
+# one request
+python -m scripts.v2.predict --bundle runs/v2/bundle \
+  --family probability --goal "Is the claim true?" \
+  --state "Water boils at 100C at sea level." \
+  --option "the claim is supported" --option "the claim is contradicted"
+
+# batch (JSON array; groups by family internally)
+python -m scripts.v2.predict --bundle runs/v2/bundle --json requests.json
+
+# print the reliability policy only
+python -m scripts.v2.predict --policy
+```
+
+The CLI exits non-zero on an invalid request (unknown family, duplicate
+options, wrong risk taxonomy). It never silently maps a risk request onto a
+different taxonomy.
+
+## Gating rules (mandatory)
+
+1. Reject or route to a human if `reliability == "experimental"`.
+2. Reject or route to a human if `abstained` is true.
+3. Never use `risk` as an automated safety gate.
+4. For `scoring`, do not rank when `pairwise` validation is not above the
+   baseline for your domain.
+5. Persist `reliability`, `warnings`, `confidence`, and `abstained` with every
+   decision for audit.
+
+## Latency and batching
+
+- CPU: batch requests of the same family. The model is one forward pass; there
+  is no generation loop.
+- GPU: `Predictor(..., device="cuda")` and `predict_batch` with a batch of
+  same-family requests.
+- Cold start is dominated by loading the 49.6M-parameter weights and tokenizer.
+- Measure p50/p95 on your hardware; do not assume the training-time numbers.
+
+## Calibration and drift
+
+`calibration.json` is fitted on the `calib` split, never on test:
+
+- `temperatures[family]` — softmax temperature;
+- `risk_thresholds[category]` — per-category threshold at FPR ≤ 5% on calib
+  (fail-closed: a category without enough evidence gets `1.01`, i.e. never
+  fires);
+- `abstention_threshold` — confidence below which a human should review.
+
+Recalibrate when live ECE or abstention rate drifts. Keep the calibration map
+versioned with the weights; never edit it by hand.
+
+## Versioning
+
+- `config.json` carries `schema_version`, the family order, and the risk
+  taxonomy. `Predictor.from_bundle` refuses a bundle whose schema, family order
+  or taxonomy does not match the code.
+- Keep the checkpoint, tokenizer, calibration and policy together. A weights
+  file without its tokenizer and calibration is not a deployable artifact.
+- Tag every deployment (`v2.0.0`, `v2.1.0`, …) and record the git commit.
+
+## Checksums
+
+After export:
+
+```bash
+cd runs/v2/bundle
+sha256sum model.safetensors tokenizer.json config.json calibration.json policy.json \
+  > SHA256SUMS
+```
+
+Verify before loading in production.
+
+## Supported scope
+
+Only `probability`, `abstention`, and `preference` are `supported` in v2.0.
+`choice`, `scoring`, and `risk` are `experimental`. That is a deliberate,
+evidence-based gate, not a missing feature.

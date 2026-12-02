@@ -58,7 +58,15 @@ python -m scripts.v2.train_sft \
   --data-dir data/v2 --tokenizer artifacts/v2/tokenizer \
   --init runs/v2/pretrain.pt --out runs/v2/sft --epochs 3
 
-# 5. Held-out evaluation + calibration (fitted on dev only)
+# 5a. Deployable bundle
+python -m scripts.v2.export --checkpoint runs/v2/sft/best.pt \
+  --tokenizer artifacts/v2/tokenizer --out runs/v2/bundle \
+  --calibration runs/v2/report/calibration.json
+
+# 5b. CLI (prints reliability + warnings)
+python -m scripts.v2.predict --bundle runs/v2/bundle --policy
+
+# 5. Held-out evaluation + calibration (fitted on calib only)
 python -m scripts.v2.evaluate \
   --data-dir data/v2 --tokenizer artifacts/v2/tokenizer \
   --checkpoint runs/v2/sft/best.pt --out runs/v2/report

@@ -8,7 +8,7 @@ VOCAB ?= 16384
 STEPS ?= 6000
 EPOCHS ?= 3
 
-.PHONY: help install test corpus tokenizer pretrain train eval export all clean
+.PHONY: help install test corpus tokenizer pretrain train eval export predict all clean
 
 help:
 	@echo "RAPPORT v2 targets:"
@@ -20,6 +20,7 @@ help:
 	@echo "  make train      multi-task supervised fine-tuning (dev selection)"
 	@echo "  make eval       held-out evaluation + calibration"
 	@echo "  make export     deployable safetensors + tokenizer + calibration bundle"
+	@echo "  make predict    print the bundle reliability policy (CLI smoke)"
 	@echo "  make all        corpus -> tokenizer -> pretrain -> train -> eval"
 	@echo ""
 	@echo "Overrides: DATA=... TOKENIZER=... RUNS=... PER_FAMILY=... STEPS=... EPOCHS=..."
@@ -53,6 +54,9 @@ export:
 	$(PYTHON) -m scripts.v2.export --checkpoint $(RUNS)/sft/best.pt \
 		--tokenizer $(TOKENIZER) --out $(RUNS)/bundle \
 		--calibration $(RUNS)/report/calibration.json
+
+predict:
+	$(PYTHON) -m scripts.v2.predict --bundle $(RUNS)/bundle --policy
 
 all: corpus tokenizer pretrain train eval export
 

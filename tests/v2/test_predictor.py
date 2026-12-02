@@ -30,6 +30,9 @@ def test_choice_prediction_is_a_distribution(tokenizer):
     assert result.chosen_index in range(4)
     assert all(0.0 <= score <= 1.0 for score in result.scores)
     assert 0.0 <= result.confidence <= 1.0
+    # The choice head is honest about being experimental.
+    assert result.reliability in {"abstain", "experimental"}
+    assert result.warnings
 
 
 def test_risk_prediction_has_one_slot_per_category(tokenizer):

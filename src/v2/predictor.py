@@ -25,6 +25,8 @@ from .config import (
     V2Config,
 )
 from .data import encode_decision
+from .policy import as_dict as policy_dict
+from .policy import family_policy
 from .tokenizer import V2Tokenizer
 
 LISTWISE = frozenset({"choice", "preference", "probability", "abstention"})
@@ -62,6 +64,8 @@ class DecisionResult:
     abstained: bool
     thresholds_used: dict[str, float] = field(default_factory=dict)
     truncated: bool = False
+    reliability: str = "supported"
+    warnings: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -75,6 +79,8 @@ class DecisionResult:
             "abstained": self.abstained,
             "thresholds_used": self.thresholds_used,
             "truncated": self.truncated,
+            "reliability": self.reliability,
+            "warnings": list(self.warnings),
         }
 
 
@@ -155,6 +161,7 @@ class Predictor:
         save_file(state, str(path / "model.safetensors"))
         (path / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2))
         self.tokenizer.save(path)
+        (path / "policy.json").write_text(json.dumps(policy_dict(), indent=2))
         if self.calibration is not None:
             (path / "calibration.json").write_text(
                 json.dumps(
@@ -255,6 +262,10 @@ class Predictor:
                         abstained=abstained,
                         thresholds_used=thresholds,
                         truncated=item.truncated,
+                        reliability=("abstain" if abstained else family_policy(family).status),
+                        warnings=(family_policy(family).reason,)
+                        if family_policy(family).status != "supported"
+                        else (),
                     )
                 )
             elif family == "scoring":
@@ -271,6 +282,10 @@ class Predictor:
                         abstained=False,
                         thresholds_used={},
                         truncated=item.truncated,
+                        reliability=family_policy(family).status,
+                        warnings=(family_policy(family).reason,)
+                        if family_policy(family).status != "supported"
+                        else (),
                     )
                 )
             else:  # risk
@@ -296,6 +311,8 @@ class Predictor:
                         abstained=False,
                         thresholds_used=thresholds,
                         truncated=item.truncated,
+                        reliability="experimental",
+                        warnings=(family_policy("risk").reason,),
                     )
                 )
         return results
