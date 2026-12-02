@@ -32,16 +32,18 @@ stages:
     mask_rate: 0.20
     replacement: "80% [MASK] / 10% random / 10% keep"
     seq_len: 512
-    batch: 16
-    grad_accum: 4
+    batch: 32
+    grad_accum: 2
     lr: 6.0e-4
-    steps: 6000
+    steps: 2500
   sft:
     script: scripts.v2.train_sft
-    epochs: 3
-    batch: 16
-    grad_accum: 4
-    lr: 3.0e-4
+    data: "balanced 60k subset (10k per family)"
+    epochs: 2
+    batch: 32
+    grad_accum: 2
+    max_len: 512
+    lr: 2.0e-4
     head_lr: 1.0e-3
     weight_decay: 0.01
     warmup: 300

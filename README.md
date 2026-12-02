@@ -86,6 +86,33 @@ before splitting; group-disjoint source-aware splits; no post-hoc 13-gram
 quarantine; `(state, options)` cannot carry two labels; risk categories map
 through one declared table.
 
+## Reference GPU recipe (one T4, audited)
+
+The exact run used for the first end-to-end v2 checkpoint:
+
+```bash
+# 1. MLM on the SFT layout, 2,500 steps, effective batch 64
+python -m scripts.v2.pretrain_mlm --data data/v2/train.parquet \
+  --tokenizer artifacts/v2/tokenizer --out runs/v2/pretrain.pt \
+  --steps 2500 --batch 32 --accum 2 --seq 512 --lr 6e-4 \
+  --eval-every 500 --save-every 500
+
+# 2. SFT on a balanced 60k subset (10k per family), 2 epochs
+python -m scripts.v2.train_sft --data-dir data/v2sft \
+  --tokenizer artifacts/v2/tokenizer --init runs/v2/pretrain.pt \
+  --out runs/v2/sft --epochs 2 --batch 32 --accum 2 --max-len 512 \
+  --eval-every 250 --patience 3 --lr 2e-4 --head-lr 1e-3
+
+# 3. Calibrated evaluation on test + OOD (calibration fitted on calib)
+python -m scripts.v2.evaluate --data-dir data/v2 \
+  --tokenizer artifacts/v2/tokenizer \
+  --checkpoint runs/v2/sft/best.pt --out runs/v2/report
+```
+
+Checkpoints are atomic and resumable; `--resume` restores model, optimizer,
+scaler and RNG state. Dev selection, early stopping and calibration splits are
+separate by construction.
+
 ## Layout
 
 ```
