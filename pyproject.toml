@@ -67,6 +67,7 @@ packages = [
   "src.training",
   "src.training.core",
   "src.training.multitask",
+  "src.v2",
 ]
 
 [tool.setuptools.package-data]
