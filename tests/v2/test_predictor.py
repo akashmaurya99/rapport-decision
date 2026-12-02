@@ -77,6 +77,19 @@ def test_bundle_round_trip(tokenizer, tmp_path):
     assert second.probabilities == first.probabilities
 
 
+def test_per_family_abstention_threshold_overrides_pooled(tokenizer):
+    predictor = _predictor(tokenizer)
+    request = DecisionRequest("choice", "g", "s", ("a", "b", "c", "d"))
+    predictor.calibration = Calibration(
+        temperatures={},
+        risk_thresholds={},
+        abstention_threshold=1.01,
+        abstention_thresholds={"choice": 0.0},
+    )
+    result = predictor.predict(request)
+    assert result.abstained is False
+
+
 def test_calibration_temperature_is_applied(tokenizer):
     predictor = _predictor(tokenizer)
     request = DecisionRequest("choice", "g", "s", ("a", "b", "c", "d"))

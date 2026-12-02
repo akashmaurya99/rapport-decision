@@ -142,7 +142,12 @@ def main() -> None:
         print("[eval] no calib split; falling back to dev (less strict)")
         calib = dev
 
-    calibration_payload: dict[str, object] = {"temperatures": {}, "risk_thresholds": {}, "abstention_threshold": None}
+    calibration_payload: dict[str, object] = {
+        "temperatures": {},
+        "risk_thresholds": {},
+        "abstention_threshold": None,
+        "abstention_thresholds": {},
+    }
     report: dict[str, object] = {}
     ood_report: dict[str, object] = {}
 
@@ -186,7 +191,10 @@ def main() -> None:
             calibration_payload["temperatures"]["risk"] = temperature
             report["risk"]["binary_temperature"] = temperature
 
-    # Abstention threshold from calib listwise rows.
+    # Abstention thresholds: per family, fitted on calib. A pooled threshold is
+    # kept only for backward compatibility; it is never used when a family
+    # threshold exists (the pooled value made a 0.79-confidence probability
+    # call abstain).
     confidences: list[float] = []
     correct: list[float] = []
     for family in LISTWISE:
@@ -196,16 +204,26 @@ def main() -> None:
         temperature = float(calibration_payload["temperatures"].get(family, 1.0))
         safe = apply_temperature(tensors["logits"], temperature)
         probs = torch.softmax(safe.masked_fill(~torch.isfinite(safe), -1e4), dim=-1)
-        confidences.extend(probs.max(dim=-1).values.tolist())
-        correct.extend((probs.argmax(dim=-1) == tensors["label_gold"].long()).float().tolist())
+        family_conf = probs.max(dim=-1).values.tolist()
+        family_correct = (probs.argmax(dim=-1) == tensors["label_gold"].long()).float().tolist()
+        family_threshold = fit_abstention_threshold(family_conf, family_correct, max_error=0.05)
+        calibration_payload["abstention_thresholds"][family] = family_threshold
+        if family in report:
+            report[family]["abstention_threshold"] = family_threshold
+            report[family]["coverage_at_5pct_error"] = float(
+                sum(1 for value in family_conf if value >= family_threshold) / len(family_conf)
+            )
+        confidences.extend(family_conf)
+        correct.extend(family_correct)
     if confidences:
-        threshold = fit_abstention_threshold(confidences, correct, max_error=0.05)
-        calibration_payload["abstention_threshold"] = threshold
+        pooled = fit_abstention_threshold(confidences, correct, max_error=0.05)
+        calibration_payload["abstention_threshold"] = pooled
         report["selective"] = {
-            "abstention_threshold": threshold,
-            "coverage_at_5pct_error": float(
-                sum(1 for c in confidences if c >= threshold) / len(confidences)
+            "pooled_abstention_threshold": pooled,
+            "pooled_coverage_at_5pct_error": float(
+                sum(1 for value in confidences if value >= pooled) / len(confidences)
             ),
+            "per_family": calibration_payload["abstention_thresholds"],
         }
 
     save_json(os.path.join(args.out, "report.json"), report)

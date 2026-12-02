@@ -89,6 +89,7 @@ class Calibration:
     temperatures: dict[str, float] = field(default_factory=dict)
     risk_thresholds: dict[str, float] = field(default_factory=dict)
     abstention_threshold: float | None = None
+    abstention_thresholds: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> "Calibration":
@@ -103,6 +104,10 @@ class Calibration:
                 for key, value in payload.get("risk_thresholds", {}).items()
             },
             abstention_threshold=payload.get("abstention_threshold"),
+            abstention_thresholds={
+                str(key): float(value)
+                for key, value in payload.get("abstention_thresholds", {}).items()
+            },
         )
 
 
@@ -169,6 +174,7 @@ class Predictor:
                         "temperatures": self.calibration.temperatures,
                         "risk_thresholds": self.calibration.risk_thresholds,
                         "abstention_threshold": self.calibration.abstention_threshold,
+                        "abstention_thresholds": self.calibration.abstention_thresholds,
                     },
                     indent=2,
                 )
@@ -242,11 +248,11 @@ class Predictor:
                 chosen = int(torch.tensor(probs).argmax()) if probs else None
                 confidence = max(probs) if probs else 0.0
                 thresholds: dict[str, float] = {"temperature": temperature}
-                threshold = (
-                    self.calibration.abstention_threshold
-                    if self.calibration is not None
-                    else None
-                )
+                threshold = None
+                if self.calibration is not None:
+                    threshold = self.calibration.abstention_thresholds.get(
+                        family, self.calibration.abstention_threshold
+                    )
                 abstained = bool(threshold is not None and confidence < threshold)
                 if threshold is not None:
                     thresholds["abstention"] = float(threshold)

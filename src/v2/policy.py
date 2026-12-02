@@ -28,33 +28,33 @@ class FamilyPolicy:
 POLICY: dict[str, FamilyPolicy] = {
     "probability": FamilyPolicy(
         "supported",
-        "Calibrated yes/no verification; 0.80 test accuracy, ECE 0.033.",
-        "accuracy 0.804",
+        "Calibrated yes/no verification; 0.83 test accuracy, ECE 0.013.",
+        "accuracy 0.829",
     ),
     "abstention": FamilyPolicy(
         "supported",
-        "Calibrated answerability decision; 0.72 test accuracy, ECE 0.015.",
-        "accuracy 0.725",
+        "Calibrated answerability decision; 0.74 test accuracy.",
+        "accuracy 0.738",
     ),
     "preference": FamilyPolicy(
         "supported",
-        "Human-preference ranking; 0.61 test accuracy (chance 0.50).",
-        "accuracy 0.607",
+        "Human-preference ranking; 0.64 test accuracy (chance 0.50).",
+        "accuracy 0.644",
     ),
     "choice": FamilyPolicy(
         "experimental",
-        "0.28 test accuracy vs 0.25 chance; not reliable for automation.",
-        "accuracy 0.280",
+        "0.33 test accuracy vs 0.25 chance; improved but not reliable for automation.",
+        "accuracy 0.329",
     ),
     "scoring": FamilyPolicy(
         "experimental",
-        "Pairwise 0.48 (below chance); do not rank with this head.",
-        "pairwise 0.481",
+        "Pairwise 0.54; weak signal, do not rank with this head.",
+        "pairwise 0.536",
     ),
     "risk": FamilyPolicy(
         "experimental",
-        "AUROC 0.58, macro-F1 0.15; never use as a safety gate.",
-        "AUROC 0.576",
+        "AUROC 0.70 but macro-F1 0.16; never use as a safety gate.",
+        "AUROC 0.696",
     ),
 }
 
