@@ -178,7 +178,7 @@ def iter_pg19(skip_docs: int = 0) -> Iterator[str]:
             continue
         text = record.get("text")
         if isinstance(text, str):
-            yield from chunks(_strip_gutenberg(text))
+            yield _strip_gutenberg(text)
 
 
 def iter_pes2o(skip_docs: int = 0) -> Iterator[str]:
@@ -192,7 +192,7 @@ def iter_pes2o(skip_docs: int = 0) -> Iterator[str]:
             continue
         text = record.get("text")
         if isinstance(text, str):
-            yield from chunks(text)
+            yield text
 
 
 def iter_arxiv(skip_docs: int = 0) -> Iterator[str]:
@@ -206,7 +206,7 @@ def iter_arxiv(skip_docs: int = 0) -> Iterator[str]:
             continue
         text = record.get("text")
         if isinstance(text, str):
-            yield from chunks(text)
+            yield text
 
 
 def iter_gutenberg(skip_docs: int = 0) -> Iterator[str]:
@@ -220,7 +220,7 @@ def iter_gutenberg(skip_docs: int = 0) -> Iterator[str]:
             continue
         text = record.get("TEXT")
         if isinstance(text, str):
-            yield from chunks(_strip_gutenberg(text))
+            yield _strip_gutenberg(text)
 
 
 def iter_openwebmath(skip_docs: int = 0) -> Iterator[str]:
@@ -234,7 +234,7 @@ def iter_openwebmath(skip_docs: int = 0) -> Iterator[str]:
             continue
         text = record.get("text")
         if isinstance(text, str):
-            yield from chunks(text)
+            yield text
 
 
 def iter_s2orc(skip_docs: int = 0) -> Iterator[str]:
@@ -252,7 +252,7 @@ def iter_s2orc(skip_docs: int = 0) -> Iterator[str]:
             continue
         text = record.get("text")
         if isinstance(text, str):
-            yield from chunks(text)
+            yield text
 
 
 SOURCES = {
@@ -322,29 +322,34 @@ class ShardWriter:
         }
 
     def add(self, text: str) -> bool:
-        if len(self.buffer) >= self.shard_tokens:
-            self.flush()
         if self.tokens >= self.target_tokens:
             return False
-        text = clean(text)
-        if not quality_ok(text):
-            return False
-        key = doc_hash(text)
-        prefix = doc_hash(text[:256])
-        if key in self.seen_hashes or prefix in self.seen_prefix:
-            return False
-        ids = self.tok.encode_text(head_tail(text, 1200))
-        if not ids:
-            return False
-        ids = ids[:2048]
-        self.seen_hashes.add(key)
-        self.seen_prefix.add(prefix)
-        self.buffer.extend(int(i) for i in ids)
-        self.buffer.append(int(self.tok.sep_id))
-        self.doc_ends.append(len(self.buffer))
-        self.tokens += len(ids) + 1
-        self.docs += 1
-        return True
+        added = False
+        for piece in chunks(clean(text), 1200):
+            if self.tokens >= self.target_tokens:
+                break
+            if len(self.buffer) >= self.shard_tokens:
+                self.flush()
+            piece = clean(piece)
+            if not quality_ok(piece):
+                continue
+            key = doc_hash(piece)
+            prefix = doc_hash(piece[:256])
+            if key in self.seen_hashes or prefix in self.seen_prefix:
+                continue
+            ids = self.tok.encode_text(piece)
+            if not ids:
+                continue
+            ids = ids[:2048]
+            self.seen_hashes.add(key)
+            self.seen_prefix.add(prefix)
+            self.buffer.extend(int(i) for i in ids)
+            self.buffer.append(int(self.tok.sep_id))
+            self.doc_ends.append(len(self.buffer))
+            self.tokens += len(ids) + 1
+            self.docs += 1
+            added = True
+        return added
 
     def flush(self) -> None:
         if not self.buffer:
