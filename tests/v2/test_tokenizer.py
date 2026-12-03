@@ -5,7 +5,6 @@ import pytest
 from src.v2.tokenizer import (
     CLS_TOKEN,
     DEC_TOKEN,
-    PAD_TOKEN,
     SPECIAL_TOKENS,
     V2Tokenizer,
     train_tokenizer,

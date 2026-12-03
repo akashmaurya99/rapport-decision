@@ -102,9 +102,7 @@ def fit_risk_temperatures(
     if logits.dim() != 2 or logits.shape != targets.shape:
         raise ValueError("risk logits and targets must be [N, C] with equal shape")
     if logits.shape[1] != len(RISK_CATEGORIES):
-        raise ValueError(
-            f"expected {len(RISK_CATEGORIES)} risk columns, got {logits.shape[1]}"
-        )
+        raise ValueError(f"expected {len(RISK_CATEGORIES)} risk columns, got {logits.shape[1]}")
     return {
         name: fit_binary_temperature(logits[:, index], targets[:, index], bounds)
         for index, name in enumerate(RISK_CATEGORIES)
@@ -129,9 +127,7 @@ def fit_risk_thresholds(
     if probs.shape != gold.shape:
         raise ValueError("probabilities and targets must have the same shape")
     if probs.shape[1] != len(RISK_CATEGORIES):
-        raise ValueError(
-            f"expected {len(RISK_CATEGORIES)} risk columns, got {probs.shape[1]}"
-        )
+        raise ValueError(f"expected {len(RISK_CATEGORIES)} risk columns, got {probs.shape[1]}")
     thresholds: dict[str, float] = {}
     for index, name in enumerate(RISK_CATEGORIES):
         column = probs[:, index]

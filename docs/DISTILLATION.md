@@ -8,7 +8,7 @@ be LLM-generated, and where does it go?**
 | Stage | Size today | Allowed synthetic share | Reasoning |
 |---|---|---|---|
 | MLM pretraining | 1,000,000,785 tokens | **0–5%** (0% in the current run) | The 1B real-token corpus is the asset. Generic LLM prose is lower-diversity and over-smoothed; recursively generated text degrades distribution tails. Verified "textbook" data can help (Phi-1 used ~7%), but only under heavy filtering, which is not what a 10% generic injection is. |
-| SFT / decision episodes | 160,441 rows | **10–30%** | This is where distillation pays: teacher decisions on the student's exact task distribution, hard negatives and counterfactuals. 10% (16,044 rows) is the current, conservative first injection. |
+| SFT / decision episodes | 158,713 rows | **10–30%** | This is where distillation pays: teacher decisions on the student's exact task distribution, hard negatives and counterfactuals. 10% (15,871 rows) is the current, conservative first injection. |
 | Dev / calib / test / OOD | 62,064 rows | **0%** | Synthetic evaluation data measures the generator, not the model. Enforced in code. |
 | Risk / safety labels | 23,854 rows | **0%** | Safety labels must be human. Enforced in code: the generator cannot emit `risk`. |
 | Tokenizer training | corpus sample | **0%** | Synthetic text would skew the 16k BPE merge statistics. |
@@ -50,16 +50,16 @@ distillation".
 
 ## 4. What was actually generated
 
-Without a teacher API in this environment, the 16,044 rows are **programmatic**,
+Without a teacher API in this environment, the 15,871 rows are **programmatic**,
 not teacher output. They are real ground truth, computed and then re-verified by
 an independent parser:
 
 | Family | Rows | What it teaches | Verification |
 |---|---:|---|---|
-| probability | 4,143 | whether a claim is supported by provided evidence: sum comparisons ("greater than / less than / exactly"), divisibility (affirmative and negated), primality ("is prime" / "is composite") | recompute the arithmetic from the claim and evidence text |
-| abstention | 4,854 | whether the state contains the decisive fact: sufficient, non-decisive filler, and **wrong-entity** contexts that name the capital of a *different* city | parse the city, look up its country, check whether the decisive sentence is about *that* city |
-| choice | 4,843 | multi-step arithmetic; distractors are named reasoning slips (forgot a term, wrong sign, dropped a day), at least one far from the answer | recompute the answer; exactly one option may match and it must be gold |
-| scoring | 2,204 | rubric coverage in prose replies that mix affirmative and **negated** mentions | count only affirmative mentions; substring counting gives the wrong score |
+| probability | 4,235 | whether a claim is supported by provided evidence: sum comparisons ("greater than / less than / exactly"), divisibility (affirmative and negated), primality ("is prime" / "is composite") | recompute the arithmetic from the claim and evidence text |
+| abstention | 4,771 | whether the state contains the decisive fact: sufficient, non-decisive filler, and **wrong-entity** contexts that name the capital of a *different* city | parse the city, look up its country, check whether the decisive sentence is about *that* city |
+| choice | 4,790 | multi-step arithmetic; distractors are named reasoning slips (forgot a term, wrong sign, dropped a day), at least one far from the answer | recompute the answer; exactly one option may match and it must be gold |
+| scoring | 2,075 | rubric coverage in prose replies that mix affirmative and **negated** mentions | count only affirmative mentions; substring counting gives the wrong score |
 | risk | 0 | — | forbidden |
 | preference | 0 | — | forbidden (no computable ground truth) |
 
@@ -93,6 +93,29 @@ A 20-row audit sample cannot validate corpus-level diversity or a corpus-level
 rule: it is too small, and one reviewed sample contained none of the `is prime`
 claims that are 17% of the corpus. The recorded audit is computed over every
 row; use it, not a sample, to judge a shortcut.
+
+### 4.2 Near-duplicate leakage in the split (found and fixed)
+
+MinHash over the 206,461 real rows found **4,775 cross-split pairs at estimated
+Jaccard >= 0.8**, with exact Jaccard up to **0.96** between train and test:
+HH-RLHF prompts with and without the `Human:` prefix, apostrophe variants,
+lightly clipped quotes. The v2 split keyed on an exact document prefix, so a
+variant could land on both sides of a split, and a test metric computed on that
+corpus would partly measure memorisation.
+
+`data/v3` clusters rows by 5-gram MinHash (64 hashes, 16x4 bands, bottom-k
+sketch) and assigns each **whole group** to one split: 112,332 groups covering
+94,129 near-duplicate rows (largest group 282), 8,660 rows moved. Re-running the
+analyser on the rebuilt corpus reports **0 cross-split groups**.
+
+A second pass drops train rows that share a **13-gram** with any evaluation
+split: 9,469 of 152,311 rows (6.2%). `scripts/v2/decontaminate.py` then reports
+**0 contaminated documents** against dev+calib+test+ood.
+
+This changes the split sizes and therefore the evaluation sets:
+train 158,713 (142,842 real + 15,871 synthetic) / dev 18,513 / calib 17,873 /
+test 14,363 / ood 3,401. v3 metrics are measured on these sets, not on the v2.1
+ones.
 
 ## 5. Quality bar (all enforced)
 

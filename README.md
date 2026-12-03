@@ -186,7 +186,7 @@ behaviour, not where they dilute the language corpus:
 | Stage | Synthetic share |
 |---|---|
 | MLM pretraining (1B tokens) | **0%** (policy allows 0–5%, verified only) |
-| SFT (`data/v3`, 160,441 rows) | **10%** — 16,044 re-verified rows |
+| SFT (`data/v3`, 158,713 rows) | **10%** — 15,871 re-verified rows |
 | dev / calib / test / OOD | **0%**, enforced at build time |
 | risk / safety labels | **0%**, enforced at build time |
 | tokenizer training | **0%** |

@@ -55,6 +55,10 @@ sft:
   script: scripts.v2.train_sft
   data: data/v3              # real rows + 10% verified distillation (docs/DISTILLATION.md)
   distill_share: 0.10
+  real_train_rows: 142842
+  synthetic_rows: 15871
+  near_dup_safe_split: true      # 0 cross-split near-duplicate groups
+  eval_decontaminated: true      # 0 train documents share a 13-gram with eval
   distill_policy: "0% synthetic in pretraining; 10% in SFT; 0% in eval; 0% risk"
   command: >
     python -m scripts.v2.train_sft

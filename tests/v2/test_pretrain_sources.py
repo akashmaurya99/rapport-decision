@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 import torch
 
-from src.v2.tokens_corpus import TokenCorpus
 from tests.v2.conftest import choice_row, risk_row
 
 
@@ -92,14 +91,12 @@ def test_layout_source_brings_dec_and_the_header_block(tokenizer):
 def test_sft_stream_fingerprint_changes_with_the_stream():
     import argparse
 
-    from src.v2.config import V2Config
     from scripts.v2.train_sft import _stream_fingerprint
+    from src.v2.config import V2Config
 
     family = {"choice": [choice_row() for _ in range(4)]}
     config = V2Config(vocab_size=600, d_model=64, n_layers=2, n_heads=4, ffn_hidden=128)
-    base = argparse.Namespace(
-        batch=2, accum=1, epochs=1, seed=13, family_weights="", max_len=0
-    )
+    base = argparse.Namespace(batch=2, accum=1, epochs=1, seed=13, family_weights="", max_len=0)
     first = _stream_fingerprint(base, 2, family, config)
     assert first == _stream_fingerprint(base, 2, family, config)
     for change in ({"batch": 3}, {"accum": 2}, {"epochs": 2}, {"family_weights": "choice=2"}):
@@ -111,6 +108,7 @@ def test_tokenizer_rejects_non_contiguous_special_ids(tokenizer):
     from src.v2.tokenizer import V2Tokenizer
 
     broken = tokenizer._tok
+
     # A tokenizer whose specials are not 0..N-1 would silently make [SEP] and
     # [DEC] maskable in MLM pretraining, so construction must fail loudly.
     class Fake:

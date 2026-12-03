@@ -81,13 +81,10 @@ class V2Config:
             if not low <= value <= high:
                 raise ValueError(f"{name}={value} outside [{low}, {high}]")
         if self.d_model % self.n_heads:
-            raise ValueError(
-                f"d_model={self.d_model} is not divisible by n_heads={self.n_heads}"
-            )
+            raise ValueError(f"d_model={self.d_model} is not divisible by n_heads={self.n_heads}")
         if self.d_model % self.n_fusion_heads:
             raise ValueError(
-                f"d_model={self.d_model} is not divisible by "
-                f"n_fusion_heads={self.n_fusion_heads}"
+                f"d_model={self.d_model} is not divisible by n_fusion_heads={self.n_fusion_heads}"
             )
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
@@ -105,10 +102,7 @@ class V2Config:
         block = attn + ffn + norm
         family = self.num_families * self.d_model
         heads = 3 * self.d_model + self.d_model * self.d_model * 2
-        fusion = (
-            4 * self.d_model * self.d_model
-            + 2 * self.d_model * (2 * self.d_model)
-        )
+        fusion = 4 * self.d_model * self.d_model + 2 * self.d_model * (2 * self.d_model)
         return emb + self.n_layers * block + family + heads + fusion
 
     def to_dict(self) -> dict[str, Any]:

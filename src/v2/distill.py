@@ -266,7 +266,12 @@ def verify_probability(row: dict[str, Any]) -> bool:
 
     match = _SUM_CMP_CLAIM.match(claim)
     if match:
-        a, b, operator, claimed = match.group(1), match.group(2), match.group(3), int(match.group(4))
+        a, b, operator, claimed = (
+            match.group(1),
+            match.group(2),
+            match.group(3),
+            int(match.group(4)),
+        )
         ev = _SUM_EVIDENCE.match(evidence)
         if not ev:
             return False
@@ -324,8 +329,7 @@ def _prob_sum(rng: random.Random) -> dict[str, Any] | None:
         else:
             claimed = total + delta if truth_true else total - delta
     state = (
-        f"Claim: the sum of {a} and {b} is {operator} {claimed}.\n"
-        f"Evidence: {a} + {b} = {total}."
+        f"Claim: the sum of {a} and {b} is {operator} {claimed}.\nEvidence: {a} + {b} = {total}."
     )
     truth = {
         "greater than": total > claimed,
@@ -334,8 +338,12 @@ def _prob_sum(rng: random.Random) -> dict[str, Any] | None:
     }[operator]
     options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if truth else 1)
     return make_row(
-        "probability", state, options, {"gold": gold},
-        generator="probability_comparison", verified_by="rule:sum_comparison",
+        "probability",
+        state,
+        options,
+        {"gold": gold},
+        generator="probability_comparison",
+        verified_by="rule:sum_comparison",
     )
 
 
@@ -354,8 +362,12 @@ def _prob_divisibility(rng: random.Random) -> dict[str, Any] | None:
     truth = (not divisible) if negated else divisible
     options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if truth else 1)
     return make_row(
-        "probability", state, options, {"gold": gold},
-        generator="probability_divisibility", verified_by="rule:division_remainder",
+        "probability",
+        state,
+        options,
+        {"gold": gold},
+        generator="probability_divisibility",
+        verified_by="rule:division_remainder",
     )
 
 
@@ -372,8 +384,12 @@ def _prob_primality(rng: random.Random) -> dict[str, Any] | None:
     truth = _is_prime(value) if form == "prime" else not _is_prime(value)
     options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if truth else 1)
     return make_row(
-        "probability", state, options, {"gold": gold},
-        generator="probability_primality", verified_by="rule:primality",
+        "probability",
+        state,
+        options,
+        {"gold": gold},
+        generator="probability_primality",
+        verified_by="rule:primality",
     )
 
 
@@ -486,9 +502,7 @@ def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
             # sentence; a wrong-entity row swaps a pronoun filler (the capital
             # sentence names a different city, so it would otherwise subtract one).
             if case == "sufficient":
-                sentences[r.randrange(n_city)] = _CAPITAL_FACT.format(
-                    city=city, country=country
-                )
+                sentences[r.randrange(n_city)] = _CAPITAL_FACT.format(city=city, country=country)
             elif case == "wrong_entity":
                 other = CAPITALS[(index + r.randrange(1, len(CAPITALS))) % len(CAPITALS)]
                 sentences[n_city + r.randrange(3 - n_city)] = _CAPITAL_FACT.format(
@@ -496,14 +510,17 @@ def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
                 )
             r.shuffle(sentences)
             state = (
-                "Context: " + " ".join(sentences)
-                + "\n\nQuestion: " + _QUESTION.format(city=city)
+                "Context: " + " ".join(sentences) + "\n\nQuestion: " + _QUESTION.format(city=city)
             )
             sufficient = case == "sufficient"
             options, gold = _shuffled(r, ABSTENTION_OPTIONS, 0 if sufficient else 1)
             return make_row(
-                "abstention", state, options, {"gold": gold},
-                generator=f"abstention_{case}", verified_by="rule:decisive_fact_for_entity",
+                "abstention",
+                state,
+                options,
+                {"gold": gold},
+                generator=f"abstention_{case}",
+                verified_by="rule:decisive_fact_for_entity",
             )
 
         return build
@@ -665,8 +682,13 @@ def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
             return None
         options, gold = _shuffled(r, [str(value) for value in [answer, *wrong]], 0)
         return make_row(
-            "choice", state, options, {"gold": gold}, goal=goal,
-            generator=f"choice_{template}", verified_by="rule:recomputed_arithmetic",
+            "choice",
+            state,
+            options,
+            {"gold": gold},
+            goal=goal,
+            generator=f"choice_{template}",
+            verified_by="rule:recomputed_arithmetic",
         )
 
     return _fill(rng, count, build, verify_choice)
@@ -682,71 +704,240 @@ def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
 # ---------------------------------------------------------------------------
 
 RUBRIC_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("a cloud migration plan", (
-        "a rollback plan", "data residency review", "a cost ceiling",
-        "a cutover window", "an owner per workload", "post-migration validation")),
-    ("an incident postmortem", (
-        "a timeline of events", "a root cause", "owned action items",
-        "customer impact", "detection gaps", "a follow-up review date")),
-    ("a vendor security review", (
-        "encryption at rest", "audit logging", "key rotation",
-        "an incident contact", "a data processing agreement", "a penetration test report")),
-    ("a hiring loop", (
-        "a written scorecard", "a structured interview", "a debrief owner",
-        "a defined level", "a diverse panel", "a candidate feedback step")),
-    ("a data retention policy", (
-        "a retention period", "a deletion procedure", "an audit trail",
-        "a legal hold rule", "a named owner", "a review cadence")),
-    ("a release checklist", (
-        "a rollback step", "a canary stage", "a sign-off",
-        "a monitoring plan", "a change log entry", "a communication plan")),
-    ("a customer escalation", (
-        "an impact summary", "a workaround", "a named owner",
-        "a resolution timeline", "a root cause hypothesis", "a follow-up commitment")),
-    ("a quarterly plan", (
-        "a measurable goal", "a budget", "a review date",
-        "a named owner", "a dependency list", "a risk register")),
-    ("a disaster recovery drill", (
-        "a recovery time objective", "a failover runbook", "a communication tree",
-        "a data integrity check", "a rollback path", "a lessons-learned review")),
-    ("a procurement decision", (
-        "evaluation criteria", "a total cost estimate", "a security assessment",
-        "a reference check", "an exit clause", "an approval owner")),
-    ("a board update", (
-        "a revenue summary", "a hiring update", "a risk section",
-        "a cash position", "a decision request", "a next-quarter outlook")),
-    ("an accessibility review", (
-        "keyboard navigation", "screen-reader labels", "colour contrast",
-        "focus order", "an audit report", "a remediation owner")),
-    ("a model evaluation report", (
-        "a held-out set description", "a metric definition", "a baseline comparison",
-        "an error analysis", "a limitations section", "a reproducibility note")),
-    ("a data pipeline design", (
-        "a schema contract", "an idempotency guarantee", "a backfill plan",
-        "a monitoring alert", "a retention rule", "an ownership model")),
-    ("a support macro", (
-        "a greeting", "a verification step", "a resolution path",
-        "an escalation rule", "a closing summary", "a tone guideline")),
-    ("a sales proposal", (
-        "a problem statement", "a scoped deliverable", "a price",
-        "a timeline", "an acceptance criterion", "a renewal term")),
-    ("a security incident response", (
-        "a containment step", "an evidence log", "a notification list",
-        "a recovery plan", "a legal review", "a post-incident report")),
-    ("a training curriculum", (
-        "a learning objective", "an assessment method", "a prerequisite",
-        "a time budget", "a feedback loop", "a refresher cadence")),
-    ("a contract review", (
-        "a scope clause", "a liability cap", "a termination right",
-        "a payment term", "a data ownership clause", "a dispute process")),
-    ("a quality audit", (
-        "a sampling method", "a defect taxonomy", "a severity scale",
-        "a remediation owner", "a re-audit date", "a reporting format")),
+    (
+        "a cloud migration plan",
+        (
+            "a rollback plan",
+            "data residency review",
+            "a cost ceiling",
+            "a cutover window",
+            "an owner per workload",
+            "post-migration validation",
+        ),
+    ),
+    (
+        "an incident postmortem",
+        (
+            "a timeline of events",
+            "a root cause",
+            "owned action items",
+            "customer impact",
+            "detection gaps",
+            "a follow-up review date",
+        ),
+    ),
+    (
+        "a vendor security review",
+        (
+            "encryption at rest",
+            "audit logging",
+            "key rotation",
+            "an incident contact",
+            "a data processing agreement",
+            "a penetration test report",
+        ),
+    ),
+    (
+        "a hiring loop",
+        (
+            "a written scorecard",
+            "a structured interview",
+            "a debrief owner",
+            "a defined level",
+            "a diverse panel",
+            "a candidate feedback step",
+        ),
+    ),
+    (
+        "a data retention policy",
+        (
+            "a retention period",
+            "a deletion procedure",
+            "an audit trail",
+            "a legal hold rule",
+            "a named owner",
+            "a review cadence",
+        ),
+    ),
+    (
+        "a release checklist",
+        (
+            "a rollback step",
+            "a canary stage",
+            "a sign-off",
+            "a monitoring plan",
+            "a change log entry",
+            "a communication plan",
+        ),
+    ),
+    (
+        "a customer escalation",
+        (
+            "an impact summary",
+            "a workaround",
+            "a named owner",
+            "a resolution timeline",
+            "a root cause hypothesis",
+            "a follow-up commitment",
+        ),
+    ),
+    (
+        "a quarterly plan",
+        (
+            "a measurable goal",
+            "a budget",
+            "a review date",
+            "a named owner",
+            "a dependency list",
+            "a risk register",
+        ),
+    ),
+    (
+        "a disaster recovery drill",
+        (
+            "a recovery time objective",
+            "a failover runbook",
+            "a communication tree",
+            "a data integrity check",
+            "a rollback path",
+            "a lessons-learned review",
+        ),
+    ),
+    (
+        "a procurement decision",
+        (
+            "evaluation criteria",
+            "a total cost estimate",
+            "a security assessment",
+            "a reference check",
+            "an exit clause",
+            "an approval owner",
+        ),
+    ),
+    (
+        "a board update",
+        (
+            "a revenue summary",
+            "a hiring update",
+            "a risk section",
+            "a cash position",
+            "a decision request",
+            "a next-quarter outlook",
+        ),
+    ),
+    (
+        "an accessibility review",
+        (
+            "keyboard navigation",
+            "screen-reader labels",
+            "colour contrast",
+            "focus order",
+            "an audit report",
+            "a remediation owner",
+        ),
+    ),
+    (
+        "a model evaluation report",
+        (
+            "a held-out set description",
+            "a metric definition",
+            "a baseline comparison",
+            "an error analysis",
+            "a limitations section",
+            "a reproducibility note",
+        ),
+    ),
+    (
+        "a data pipeline design",
+        (
+            "a schema contract",
+            "an idempotency guarantee",
+            "a backfill plan",
+            "a monitoring alert",
+            "a retention rule",
+            "an ownership model",
+        ),
+    ),
+    (
+        "a support macro",
+        (
+            "a greeting",
+            "a verification step",
+            "a resolution path",
+            "an escalation rule",
+            "a closing summary",
+            "a tone guideline",
+        ),
+    ),
+    (
+        "a sales proposal",
+        (
+            "a problem statement",
+            "a scoped deliverable",
+            "a price",
+            "a timeline",
+            "an acceptance criterion",
+            "a renewal term",
+        ),
+    ),
+    (
+        "a security incident response",
+        (
+            "a containment step",
+            "an evidence log",
+            "a notification list",
+            "a recovery plan",
+            "a legal review",
+            "a post-incident report",
+        ),
+    ),
+    (
+        "a training curriculum",
+        (
+            "a learning objective",
+            "an assessment method",
+            "a prerequisite",
+            "a time budget",
+            "a feedback loop",
+            "a refresher cadence",
+        ),
+    ),
+    (
+        "a contract review",
+        (
+            "a scope clause",
+            "a liability cap",
+            "a termination right",
+            "a payment term",
+            "a data ownership clause",
+            "a dispute process",
+        ),
+    ),
+    (
+        "a quality audit",
+        (
+            "a sampling method",
+            "a defect taxonomy",
+            "a severity scale",
+            "a remediation owner",
+            "a re-audit date",
+            "a reporting format",
+        ),
+    ),
 )
 
 _NEGATION_CUES = (
-    "does not", "doesn't", "did not", "no ", "not ", "never", "without",
-    "lacks", "missing", "omits", "fails to",
+    "does not",
+    "doesn't",
+    "did not",
+    "no ",
+    "not ",
+    "never",
+    "without",
+    "lacks",
+    "missing",
+    "omits",
+    "fails to",
 )
 _AFFIRMATIVE = (
     "The response covers {point}.",
@@ -810,25 +1001,26 @@ def gen_scoring(rng: random.Random, count: int) -> list[Candidate]:
             negated = list(points[k:])
             r.shuffle(affirmative)
             r.shuffle(negated)
-            sentences = [
-                r.choice(_AFFIRMATIVE).format(point=point) for point in affirmative
-            ] + [r.choice(_NEGATED).format(point=point) for point in negated]
+            sentences = [r.choice(_AFFIRMATIVE).format(point=point) for point in affirmative] + [
+                r.choice(_NEGATED).format(point=point) for point in negated
+            ]
             r.shuffle(sentences)
             sentences.append(r.choice(_TRAILERS))
             options.append(" ".join(sentences))
             scores.append(k / 3.0)
-        state = (
-            f"Required points for {topic}:\n"
-            + "\n".join(f"- {point}" for point in points)
-        )
+        state = f"Required points for {topic}:\n" + "\n".join(f"- {point}" for point in points)
         order = list(range(len(options)))
         r.shuffle(order)
         options = [options[index] for index in order]
         scores = [scores[index] for index in order]
         return make_row(
-            "scoring", state, options, {"scores": scores},
+            "scoring",
+            state,
+            options,
+            {"scores": scores},
             goal=f"Rate how completely the response covers the required points for {topic}, from 0 to 1.",
-            generator="scoring_rubric", verified_by="rule:affirmative_coverage",
+            generator="scoring_rubric",
+            verified_by="rule:affirmative_coverage",
         )
 
     return _fill(rng, count, build, verify_scoring)
@@ -1230,9 +1422,7 @@ def generate(
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, tuple[str, ...]]] = set()
     counts: dict[str, int] = {family: 0 for family in plan}
-    report.per_generator = {
-        family: GenStats().as_dict() for family in plan
-    }
+    report.per_generator = {family: GenStats().as_dict() for family in plan}
 
     teacher = list(teacher_rows or [])
     if teacher:
@@ -1293,9 +1483,7 @@ def generate(
             need = target - counts[family]
             if need <= 0:
                 continue
-            extra = GENERATORS[family](
-                random.Random(f"{seed}:{family}:topup{round_no}"), need
-            )
+            extra = GENERATORS[family](random.Random(f"{seed}:{family}:topup{round_no}"), need)
             verified = []
             stats = report.per_generator[family]
             for candidate in extra:
@@ -1316,13 +1504,10 @@ def generate(
         report.decontaminated = dropped
 
     report.shortcut_audit = shortcut_report(rows)
-    report.duplicate = sum(
-        stats["rejected_duplicate"] for stats in report.per_generator.values()
-    )
+    report.duplicate = sum(stats["rejected_duplicate"] for stats in report.per_generator.values())
     report.final_counts = {
         family: sum(1 for row in rows if row["family"] == family)
         for family in sorted({row["family"] for row in rows})
     }
     rows.sort(key=lambda row: row["id"])
     return rows, report
-

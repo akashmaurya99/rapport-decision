@@ -24,7 +24,7 @@ import random
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
-from .config import FAMILIES, FAMILY_TO_ID, RISK_CATEGORIES
+from .config import FAMILY_TO_ID, RISK_CATEGORIES
 from .tokenizer import V2Tokenizer
 
 LISTWISE_FAMILIES = frozenset({"choice", "preference", "probability", "abstention"})
@@ -52,7 +52,6 @@ def family_max_len(family: str, override: int | None = None) -> int:
         return FAMILY_MAX_LEN[family]
     except KeyError:  # pragma: no cover - families are validated upstream
         raise CorpusRowError(f"unknown family {family!r}") from None
-
 
 
 class CorpusRowError(ValueError):
@@ -112,9 +111,7 @@ def validate_corpus_row(row: Mapping[str, Any]) -> None:
         if any(value not in (0, 1) for value in risk):
             raise CorpusRowError("risk flags must be 0 or 1")
         if tuple(texts) != RISK_CATEGORIES:
-            raise CorpusRowError(
-                "risk options must be the declared categories in declared order"
-            )
+            raise CorpusRowError("risk options must be the declared categories in declared order")
     if not isinstance(row.get("source"), str) or not row["source"]:
         raise CorpusRowError("source must be a non-empty string")
 
@@ -250,9 +247,7 @@ def _encode_core(
     fixed = 5 + 2 * n_options
     available = max_len - fixed
     if available < 8 * n_options + 8:
-        raise CorpusRowError(
-            f"max_len={max_len} cannot hold {n_options} options with markers"
-        )
+        raise CorpusRowError(f"max_len={max_len} cannot hold {n_options} options with markers")
 
     goal_take = min(len(goal_ids), max(8, min(64, available // 6)))
     remaining = available - goal_take
@@ -303,7 +298,6 @@ def _encode_core(
         dec_positions.append(len(ids) - 1)
 
     if len(ids) > max_len:  # absolute guarantee
-        overflow = len(ids) - max_len
         ids = ids[: max_len - 1] + [tokenizer.sep_id]
         position_ids = position_ids[: max_len - 1] + [max_len - 1]
         block_ids = block_ids[: max_len - 1] + [0]
@@ -473,14 +467,12 @@ class FamilyBatcher:
         self._rng = random.Random(seed)
         self._epoch = 0
         self._weights = {
-            family: max(0.0, float((weights or {}).get(family, 1.0)))
-            for family in self._rows
+            family: max(0.0, float((weights or {}).get(family, 1.0))) for family in self._rows
         }
         if not any(weight > 0 for weight in self._weights.values()):
             raise ValueError("family weights must not all be zero")
         self._proxy = {
-            family: [_row_length_proxy(row) for row in rows]
-            for family, rows in self._rows.items()
+            family: [_row_length_proxy(row) for row in rows] for family, rows in self._rows.items()
         }
         self._orders: dict[str, list[int]] = {}
         self._cursors: dict[str, int] = {}

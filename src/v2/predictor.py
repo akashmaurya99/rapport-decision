@@ -17,6 +17,7 @@ from typing import Mapping, Sequence
 
 import torch
 
+from .bundle import has_checksums, verify_checksums, write_checksums
 from .config import (
     FAMILIES,
     FAMILY_TO_ID,
@@ -24,7 +25,6 @@ from .config import (
     SCHEMA_VERSION,
     V2Config,
 )
-from .bundle import has_checksums, verify_checksums, write_checksums
 from .data import FAMILY_MAX_LEN, encode_decision, family_max_len
 from .policy import as_dict as policy_dict
 from .policy import family_policy
@@ -48,9 +48,7 @@ class DecisionRequest:
         if len(set(self.options)) != len(self.options):
             raise ValueError("option texts must be unique")
         if self.family == "risk" and tuple(self.options) != RISK_CATEGORIES:
-            raise ValueError(
-                "risk options must be the declared risk categories in order"
-            )
+            raise ValueError("risk options must be the declared risk categories in order")
 
 
 @dataclass(frozen=True)
@@ -98,12 +96,10 @@ class Calibration:
         payload = json.loads(Path(path).read_text())
         return cls(
             temperatures={
-                str(key): float(value)
-                for key, value in payload.get("temperatures", {}).items()
+                str(key): float(value) for key, value in payload.get("temperatures", {}).items()
             },
             risk_thresholds={
-                str(key): float(value)
-                for key, value in payload.get("risk_thresholds", {}).items()
+                str(key): float(value) for key, value in payload.get("risk_thresholds", {}).items()
             },
             risk_temperatures={
                 str(key): float(value)
@@ -148,9 +144,7 @@ class Predictor:
             verify_checksums(path)
         payload = json.loads((path / "config.json").read_text())
         if int(payload.get("schema_version", -1)) != SCHEMA_VERSION:
-            raise ValueError(
-                f"bundle schema {payload.get('schema_version')} != {SCHEMA_VERSION}"
-            )
+            raise ValueError(f"bundle schema {payload.get('schema_version')} != {SCHEMA_VERSION}")
         if tuple(payload.get("families", [])) != FAMILIES:
             raise ValueError("bundle family order does not match this code")
         if tuple(payload.get("risk_categories", [])) != RISK_CATEGORIES:
@@ -246,9 +240,7 @@ class Predictor:
         family_ids = torch.full(
             (batch,), FAMILY_TO_ID[family], dtype=torch.long, device=self.device
         )
-        output = self.model(
-            ids, attention, dec, mask, family_ids, positions, blocks
-        )
+        output = self.model(ids, attention, dec, mask, family_ids, positions, blocks)
 
         temperature = 1.0
         if self.calibration and family in self.calibration.temperatures:
@@ -327,13 +319,9 @@ class Predictor:
                 )
             else:  # risk
                 values = binary[index, :count].tolist()
-                thresholds = dict(
-                    self.calibration.risk_thresholds if self.calibration else {}
-                )
+                thresholds = dict(self.calibration.risk_thresholds if self.calibration else {})
                 flags = tuple(
-                    value >= thresholds.get(name, 1.0)
-                    if name in thresholds
-                    else value >= 0.5
+                    value >= thresholds.get(name, 1.0) if name in thresholds else value >= 0.5
                     for name, value in zip(RISK_CATEGORIES, values)
                 )
                 results.append(

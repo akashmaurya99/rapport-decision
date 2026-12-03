@@ -6,7 +6,15 @@ from src.v2.policy import family_policy, supported_families
 
 
 def test_supported_families_are_explicit():
-    assert set(supported_families()) == {"probability", "abstention", "preference"}
+    # probability is withheld: the v2.1 head learned an inverted label mapping.
+    assert set(supported_families()) == {"abstention", "preference"}
+
+
+def test_probability_is_withheld_not_advertised():
+    policy = family_policy("probability")
+    assert policy.status == "experimental"
+    assert "inverted" in policy.reason.lower()
+    assert "0.829" not in policy.test_metric
 
 
 def test_experimental_families_are_not_presented_as_supported():

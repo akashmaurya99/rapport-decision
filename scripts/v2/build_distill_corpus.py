@@ -36,7 +36,6 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from src.v2.distill import (  # noqa: E402
-    ABSTENTION_OPTIONS,
     PROBABILITY_OPTIONS,
     generate,
     ingest_teacher,
@@ -122,6 +121,109 @@ def repair_probability_polarity(rows: list[dict[str, Any]]) -> int:
     return flipped
 
 
+def near_dup_resplit(
+    real: dict[str, list[dict[str, Any]]],
+    *,
+    threshold: float = 0.5,
+    hash_seed: int = 13,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Re-assign splits so near-duplicate rows cannot straddle them.
+
+    The original builder splits on an exact document key, which misses variants:
+    "Human: ..." prefixes, apostrophes, a stripped quote. MinHash found ~4,800
+    cross-split pairs with exact Jaccard up to 0.96 between train and test -- a
+    corpus that measures memorisation, not generalisation. Rows are clustered by
+    5-gram MinHash and each whole cluster is assigned to one split.
+    """
+    from scripts.v2.build_corpus import _split_for_group
+    from src.v2.textsim import document_groups
+
+    flat: list[tuple[str, dict[str, Any]]] = [
+        (split, row) for split, members in real.items() for row in members
+    ]
+    texts = [str(row.get("state", "")) for _, row in flat]
+    # rows=4 per band; the S-curve threshold is (1/bands)**(1/rows), so the
+    # caller's `--resplit-threshold` selects the band count.
+    rows_per_band = 4
+    bands = max(2, int(round(1.0 / (threshold**rows_per_band))))
+    groups, too_short = document_groups(texts, seed=hash_seed, bands=bands, rows=rows_per_band)
+
+    new: dict[str, list[dict[str, Any]]] = {split: [] for split in SPLITS}
+    moved = 0
+    sizes = []
+    for members in groups:
+        canonical = flat[min(members)][1]
+        split = _split_for_group(str(canonical.get("group", "")))
+        sizes.append(len(members))
+        for index in members:
+            original, row = flat[index]
+            row["split"] = split
+            if original != split:
+                moved += 1
+            new[split].append(row)
+    rng = random.Random(hash_seed)
+    for members in new.values():
+        rng.shuffle(members)
+    stats = {
+        "method": "minhash-5gram-band-cluster",
+        "threshold": threshold,
+        "hash_seed": hash_seed,
+        "bands": bands,
+        "rows_per_band": rows_per_band,
+        "rows": len(flat),
+        "analysed": len(flat) - too_short,
+        "too_short_to_shingle": too_short,
+        "groups": len(groups),
+        "merged_groups": sum(1 for members in groups if len(members) > 1),
+        "near_duplicate_rows": sum(len(members) - 1 for members in groups),
+        "largest_group": max(sizes) if sizes else 0,
+        "rows_moved": moved,
+        "splits_before": {split: len(members) for split, members in real.items()},
+        "splits_after": {split: len(members) for split, members in new.items()},
+    }
+    return new, stats
+
+
+def decontaminate_train(
+    real: dict[str, list[dict[str, Any]]],
+    *,
+    ngram: int = 13,
+) -> dict[str, Any]:
+    """Drop train rows that share an n-gram with any evaluation split.
+
+    A 13-gram match is the standard decontamination test. Splitting by near-dup
+    cluster already keeps whole near-duplicate families together; this catches
+    the weaker case where a train row shares only a long boilerplate run with an
+    evaluation row. Evaluation splits are left intact so the metrics stay
+    comparable; only train rows are removed.
+    """
+    from src.v2.textsim import word_ngrams
+
+    evaluation: set[int] = set()
+    for split in ("dev", "calib", "test", "ood"):
+        for row in real[split]:
+            evaluation |= word_ngrams(str(row.get("state", "")), ngram)
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    by_family: dict[str, int] = {}
+    for row in real["train"]:
+        if word_ngrams(str(row.get("state", "")), ngram) & evaluation:
+            dropped += 1
+            by_family[row["family"]] = by_family.get(row["family"], 0) + 1
+        else:
+            kept.append(row)
+    before = len(real["train"])
+    real["train"] = kept
+    return {
+        "ngram": ngram,
+        "train_rows_before": before,
+        "train_rows_dropped": dropped,
+        "train_rows_after": len(kept),
+        "dropped_by_family": by_family,
+        "evaluation_documents": sum(len(real[split]) for split in ("dev", "calib", "test", "ood")),
+    }
+
+
 def _share(count: int, total: int) -> float:
     return round(count / total, 6) if total else 0.0
 
@@ -164,10 +266,10 @@ Built by `scripts/v2/build_distill_corpus.py` from `{real_dir}`.
 | Split | Rows | Content |
 |---|---:|---|
 | `train.parquet` | {total_train:,} | real rows + verified distillation rows (shuffled) |
-| `dev.parquet` | {splits['dev']:,} | real only (checkpoint selection) |
-| `calib.parquet` | {splits['calib']:,} | real only (calibration) |
-| `test.parquet` | {splits['test']:,} | real only (held-out report) |
-| `ood.parquet` | {splits['ood']:,} | real only (shift test) |
+| `dev.parquet` | {splits["dev"]:,} | real only (checkpoint selection) |
+| `calib.parquet` | {splits["calib"]:,} | real only (calibration) |
+| `test.parquet` | {splits["test"]:,} | real only (held-out report) |
+| `ood.parquet` | {splits["ood"]:,} | real only (shift test) |
 
 Synthetic share of `train`: **{share:.2%}** (cap {max_share:.0%}).
 
@@ -242,17 +344,54 @@ def main() -> None:
         action="store_true",
         help="do not repair the known inverted probability labels",
     )
+    parser.add_argument(
+        "--no-resplit",
+        action="store_true",
+        help="keep the original v2 split (do not fix near-duplicate leakage)",
+    )
+    parser.add_argument("--resplit-threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--no-decontaminate",
+        action="store_true",
+        help="keep train rows that share a 13-gram with an evaluation split",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     real = {split: _read(os.path.join(args.real_dir, f"{split}.parquet")) for split in SPLITS}
-    real_counts = {family: count for family, count in Counter(r["family"] for r in real["train"]).items()}
-    print(f"[real] train={len(real['train']):,} families={dict(sorted(real_counts.items()))}")
+    print(f"[real] train={len(real['train']):,}")
 
     repaired = 0
     if not args.no_fix_probability:
         repaired = sum(repair_probability_polarity(real[split]) for split in SPLITS)
         print(f"[labels] repaired {repaired:,} inverted probability rows across all splits")
+
+    resplit_stats: dict[str, Any] = {}
+    if not args.no_resplit:
+        real, resplit_stats = near_dup_resplit(real, threshold=args.resplit_threshold)
+        print(
+            f"[resplit] {resplit_stats['groups']:,} near-dup groups over "
+            f"{resplit_stats['rows']:,} rows "
+            f"({resplit_stats['near_duplicate_rows']:,} near-duplicate rows, "
+            f"largest {resplit_stats['largest_group']}); "
+            f"moved {resplit_stats['rows_moved']:,}; splits={resplit_stats['splits_after']}"
+        )
+
+    decontam_stats: dict[str, Any] = {}
+    if not args.no_decontaminate:
+        decontam_stats = decontaminate_train(real, ngram=args.decontam_ngram)
+        print(
+            f"[decontam] dropped {decontam_stats['train_rows_dropped']:,} of "
+            f"{decontam_stats['train_rows_before']:,} train rows sharing a "
+            f"{args.decontam_ngram}-gram with an evaluation split"
+        )
+
+    # The cap is computed from the post-resplit, post-decontamination train
+    # counts: both steps change the denominator the 10% share is measured against.
+    real_counts = {
+        family: count for family, count in Counter(r["family"] for r in real["train"]).items()
+    }
+    print(f"[real] families after split: {dict(sorted(real_counts.items()))}")
 
     weights = None
     if args.family_weights:
@@ -348,10 +487,10 @@ def main() -> None:
         raise SystemExit("train.parquet lost the 'synthetic' column; refusing to ship")
     synthetic_back = sum(1 for row in readback if row.get("synthetic"))
     if synthetic_back != len(rows):
-        raise SystemExit(
-            f"train.parquet has {synthetic_back} synthetic rows, expected {len(rows)}"
-        )
-    if any(row.get("synthetic") for split in SPLITS[1:] for row in {s: real[s] for s in SPLITS}[split]):
+        raise SystemExit(f"train.parquet has {synthetic_back} synthetic rows, expected {len(rows)}")
+    if any(
+        row.get("synthetic") for split in SPLITS[1:] for row in {s: real[s] for s in SPLITS}[split]
+    ):
         raise SystemExit("evaluation splits must not contain synthetic rows")
 
     manifest: dict[str, Any] = {
@@ -359,6 +498,8 @@ def main() -> None:
         "seed": args.seed,
         "splits": {split: len(members) for split, members in {**real, "train": merged}.items()},
         "real_counts": real_counts,
+        "near_dup_resplit": resplit_stats,
+        "eval_decontamination": decontam_stats,
         "label_fixes": {
             "probability_polarity_v1": {
                 "rows": repaired,
@@ -367,7 +508,6 @@ def main() -> None:
         },
         "distill": {
             "rows": len(rows),
-            "share_of_train": round(share, 6),
             "max_share": args.max_share,
             "max_family_share": args.max_family_share,
             "real_rows": len(real["train"]),

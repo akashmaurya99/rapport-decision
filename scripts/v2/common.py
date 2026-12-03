@@ -183,9 +183,7 @@ def make_adamw(
         )
     except (RuntimeError, TypeError) as error:
         print(f"[optim] fused AdamW unavailable ({error}); using the default kernel")
-        return torch.optim.AdamW(
-            parameter_groups, lr=lr, betas=betas, weight_decay=weight_decay
-        )
+        return torch.optim.AdamW(parameter_groups, lr=lr, betas=betas, weight_decay=weight_decay)
 
 
 def choose_device(explicit: str | None = None) -> torch.device:

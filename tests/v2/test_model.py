@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import torch
 
-from tests.v2.conftest import small_config
 from src.v2.model import RapportV2
+from tests.v2.conftest import small_config
 
 
 def test_forward_shapes_and_masking(tokenizer):
@@ -35,7 +35,6 @@ def test_forward_shapes_and_masking(tokenizer):
 def test_option_blocks_are_isolated(tokenizer):
     """An option token must not attend to another option's token."""
     config = small_config(tokenizer)
-    model = RapportV2(config).eval()
     from src.v2.data import encode_row
     from tests.v2.conftest import choice_row
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import random
 import re
 import sys
 
@@ -25,6 +24,8 @@ def test_option_carriers_match_the_real_corpus():
     # decision rule, so the carriers must be identical to the real builder's.
     from scripts.v2.build_corpus import (
         ABSTENTION_OPTIONS as REAL_ABSTRACTION,
+    )
+    from scripts.v2.build_corpus import (
         PROBABILITY_OPTIONS as REAL_PROBABILITY,
     )
 
@@ -161,8 +162,12 @@ def test_real_contamination_is_dropped():
     phrase = "the committee reviewed the proposal and rejected it after a long debate"
     state = " ".join([phrase] * 3)
     synthetic = D.make_row(
-        "probability", state, list(D.PROBABILITY_OPTIONS), {"gold": 0},
-        generator="test", verified_by="test",
+        "probability",
+        state,
+        list(D.PROBABILITY_OPTIONS),
+        {"gold": 0},
+        generator="test",
+        verified_by="test",
     )
     reference = [{"family": "choice", "state": state, "options": ["a", "b"]}]
     kept, dropped = D.decontaminate([synthetic], reference)
@@ -230,11 +235,11 @@ def test_build_cli_repairs_polarity_and_keeps_eval_real(tmp_path, monkeypatch):
             if family == "probability"
             else list(D.ABSTENTION_OPTIONS)
             if family == "abstention"
-            else ["3", "4"] if family == "choice" else ["short", "long"]
+            else ["3", "4"]
+            if family == "choice"
+            else ["short", "long"]
         )
-        labels = (
-            {"scores": [0.2, 0.8]} if family == "scoring" else {"gold": 1}
-        )
+        labels = {"scores": [0.2, 0.8]} if family == "scoring" else {"gold": 1}
         rows.append(
             {
                 "id": f"real-{index}",
@@ -291,8 +296,7 @@ def test_generation_reaches_the_exact_budget():
     rows, report = D.generate(REAL_COUNTS, max_share=0.10, seed=5)
     assert len(rows) == sum(report.plan.values())
     assert report.final_counts == {
-        family: sum(1 for row in rows if row["family"] == family)
-        for family in report.final_counts
+        family: sum(1 for row in rows if row["family"] == family) for family in report.final_counts
     }
 
 
@@ -320,7 +324,9 @@ def test_binary_labels_are_balanced():
         ("abstention", D.ABSTENTION_OPTIONS[0]),
     ):
         members = [row for row in rows if row["family"] == family]
-        positive = sum(1 for row in members if row["options"][row["labels"]["gold"]] == option_positive)
+        positive = sum(
+            1 for row in members if row["options"][row["labels"]["gold"]] == option_positive
+        )
         share = positive / len(members)
         assert 0.4 <= share <= 0.6, (family, share)
 
@@ -335,8 +341,12 @@ def test_scoring_verifier_ignores_negated_mentions():
         "The reply omits a sign-off."
     )
     row = D.make_row(
-        "scoring", state, [option, "The response covers nothing relevant."],
-        {"scores": [1 / 3, 0.0]}, generator="test", verified_by="test",
+        "scoring",
+        state,
+        [option, "The response covers nothing relevant."],
+        {"scores": [1 / 3, 0.0]},
+        generator="test",
+        verified_by="test",
     )
     assert row is not None and D.verify_scoring(row)
     wrong = dict(row, labels={"scores": [1.0, 0.0]})

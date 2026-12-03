@@ -236,9 +236,7 @@ def main() -> None:
         f"families={sorted(train_by_family)}"
     )
 
-    config = V2Config(
-        vocab_size=tokenizer.vocab_size, max_len=args.max_len or DEFAULT_MAX_LEN
-    )
+    config = V2Config(vocab_size=tokenizer.vocab_size, max_len=args.max_len or DEFAULT_MAX_LEN)
     amp_dtype, use_amp = resolve_amp(args.dtype, device)
     print(
         f"[sft] max_len per family={FAMILY_MAX_LEN} "
@@ -357,9 +355,7 @@ def main() -> None:
                 "micro_total": micro_total,
                 "stream_fingerprint": fingerprint,
                 "torch_rng": torch.get_rng_state(),
-                "cuda_rng": (
-                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-                ),
+                "cuda_rng": (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None),
                 "best_score": best_score,
                 "bad_evals": bad_evals,
             },
@@ -409,9 +405,7 @@ def main() -> None:
                 batch["position_ids"],
                 batch["block_ids"],
             )
-            loss, components = total_loss(
-                family, output, batch["labels"], pos_weight=pos_weight
-            )
+            loss, components = total_loss(family, output, batch["labels"], pos_weight=pos_weight)
             loss = loss / args.accum
         if scaler is not None:
             scaler.scale(loss).backward()

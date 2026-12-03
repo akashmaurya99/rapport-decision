@@ -31,9 +31,7 @@ def wikipedia_texts(limit: int) -> Iterable[str]:
         return
     from datasets import load_dataset
 
-    dataset = load_dataset(
-        "wikipedia", "20220301.en", streaming=True, split="train"
-    )
+    dataset = load_dataset("wikipedia", "20220301.en", streaming=True, split="train")
     for index, record in enumerate(dataset):
         if index >= limit:
             return

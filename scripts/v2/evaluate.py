@@ -24,7 +24,6 @@ import torch  # noqa: E402
 from src.v2.calibration import (  # noqa: E402
     apply_temperature,
     fit_abstention_threshold,
-    fit_binary_temperature,
     fit_risk_temperatures,
     fit_risk_thresholds,
     fit_temperature,
@@ -51,21 +50,22 @@ from src.v2.tokenizer import V2Tokenizer  # noqa: E402
 LISTWISE = {"choice", "preference", "probability", "abstention"}
 
 
-def listwise_report(logits: torch.Tensor, gold: torch.Tensor, temperature: float = 1.0) -> dict[str, float]:
+def listwise_report(
+    logits: torch.Tensor, gold: torch.Tensor, temperature: float = 1.0
+) -> dict[str, float]:
     safe = logits.float().masked_fill(~torch.isfinite(logits), -1e4)
     probs = torch.softmax(safe / temperature, dim=-1)
     confidence = probs.max(dim=-1).values
     correct = (safe.argmax(dim=-1) == gold).float()
     valid = torch.isfinite(logits).sum(dim=-1).float()
-    chance = (1.0 / valid).mean()
     acc = accuracy(logits, gold)
     return {
         "accuracy": acc,
         "chance_corrected": chance_corrected(acc, float(valid.mean())),
-        "nll": multiclass_nll(safe, gold) if temperature == 1.0 else float(
-            -torch.log_softmax(safe / temperature, dim=-1)[
-                torch.arange(len(gold)), gold
-            ].mean()
+        "nll": multiclass_nll(safe, gold)
+        if temperature == 1.0
+        else float(
+            -torch.log_softmax(safe / temperature, dim=-1)[torch.arange(len(gold)), gold].mean()
         ),
         "brier": multiclass_brier(safe / temperature, gold),
         "ece": expected_calibration_error(confidence, correct),
@@ -76,10 +76,16 @@ def listwise_report(logits: torch.Tensor, gold: torch.Tensor, temperature: float
     }
 
 
-def evaluate_family(family: str, tensors: dict[str, torch.Tensor], temperature: float) -> dict[str, object]:
+def evaluate_family(
+    family: str, tensors: dict[str, torch.Tensor], temperature: float
+) -> dict[str, object]:
     if family in LISTWISE:
         gold = tensors["label_gold"].long()
-        return {"n": len(gold), "raw": listwise_report(tensors["logits"], gold), "calibrated": listwise_report(tensors["logits"], gold, temperature)}
+        return {
+            "n": len(gold),
+            "raw": listwise_report(tensors["logits"], gold),
+            "calibrated": listwise_report(tensors["logits"], gold, temperature),
+        }
     if family == "scoring":
         mask = tensors["label_score_mask"].bool()
         predicted = tensors["scores"][mask]
@@ -135,14 +141,18 @@ def main() -> None:
 
     device = choose_device(args.device or None)
     amp_dtype, use_amp = resolve_amp(args.dtype, device)
-    print(f"[evaluate] device={device} amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}")
+    print(
+        f"[evaluate] device={device} amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}"
+    )
     tokenizer = V2Tokenizer.load(args.tokenizer)
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = V2Config.from_dict(payload["config"])
     model = RapportV2(config).to(device)
     model.load_state_dict(payload["model"])
     model.eval()
-    print(f"[eval] device={device} step={payload.get('step')} params={model.parameter_count()/1e6:.2f}M")
+    print(
+        f"[eval] device={device} step={payload.get('step')} params={model.parameter_count() / 1e6:.2f}M"
+    )
 
     dev = group_by_family(read_rows(os.path.join(args.data_dir, "dev.parquet")))
     calib = group_by_family(read_rows(os.path.join(args.data_dir, "calib.parquet")))
@@ -167,8 +177,12 @@ def main() -> None:
         tensors = infer_family(model, rows, tokenizer, None, device, amp_dtype=amp_dtype)
         temperature = 1.0
         if family in LISTWISE and calib.get(family):
-            calib_tensors = infer_family(model, calib[family], tokenizer, None, device, amp_dtype=amp_dtype)
-            temperature = fit_temperature(calib_tensors["logits"], calib_tensors["label_gold"].long())
+            calib_tensors = infer_family(
+                model, calib[family], tokenizer, None, device, amp_dtype=amp_dtype
+            )
+            temperature = fit_temperature(
+                calib_tensors["logits"], calib_tensors["label_gold"].long()
+            )
             calibration_payload["temperatures"][family] = temperature
         entry = evaluate_family(family, tensors, temperature)
         entry["temperature"] = temperature
@@ -176,13 +190,17 @@ def main() -> None:
         print(f"[eval] {family}: {entry}")
 
         if ood.get(family):
-            ood_tensors = infer_family(model, ood[family], tokenizer, None, device, amp_dtype=amp_dtype)
+            ood_tensors = infer_family(
+                model, ood[family], tokenizer, None, device, amp_dtype=amp_dtype
+            )
             ood_report[family] = evaluate_family(family, ood_tensors, temperature)
 
     # Risk: per-category temperature, then thresholds fitted on the
     # calibrated calibration probabilities (never on test).
     if calib.get("risk"):
-        calib_tensors = infer_family(model, calib["risk"], tokenizer, None, device, amp_dtype=amp_dtype)
+        calib_tensors = infer_family(
+            model, calib["risk"], tokenizer, None, device, amp_dtype=amp_dtype
+        )
         calib_logits = calib_tensors["binary"].float()
         calib_target = calib_tensors["label_risk"]
         risk_temperatures = fit_risk_temperatures(calib_logits, calib_target)
@@ -195,7 +213,9 @@ def main() -> None:
         thresholds = fit_risk_thresholds(calib_probs, calib_target, max_fpr=0.05)
         calibration_payload["risk_thresholds"] = thresholds
         if "risk" in report:
-            test_tensors = infer_family(model, test["risk"], tokenizer, None, device, amp_dtype=amp_dtype)
+            test_tensors = infer_family(
+                model, test["risk"], tokenizer, None, device, amp_dtype=amp_dtype
+            )
             test_logits = test_tensors["binary"].float()
             test_probs = torch.sigmoid(test_logits / temperature)
             test_target = test_tensors["label_risk"]
@@ -204,7 +224,9 @@ def main() -> None:
                 dim=1,
             ).float()
             report["risk"]["f1_at_calibrated_thresholds"] = macro_f1(fired, test_target)
-            report["risk"]["balanced_accuracy_at_thresholds"] = balanced_accuracy(fired, test_target)
+            report["risk"]["balanced_accuracy_at_thresholds"] = balanced_accuracy(
+                fired, test_target
+            )
             report["risk"]["brier_macro"] = float(
                 sum(brier(test_probs[:, i], test_target[:, i]) for i in range(len(RISK_CATEGORIES)))
                 / len(RISK_CATEGORIES)

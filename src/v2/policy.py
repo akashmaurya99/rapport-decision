@@ -27,9 +27,12 @@ class FamilyPolicy:
 
 POLICY: dict[str, FamilyPolicy] = {
     "probability": FamilyPolicy(
-        "supported",
-        "Calibrated yes/no verification; 0.83 test accuracy, ECE 0.013.",
-        "accuracy 0.829",
+        "experimental",
+        "WITHHELD: the v2.1 probability labels were inverted (SUPPORTS was mapped "
+        "to 'contradicted'), so the shipped head learned the opposite mapping and "
+        "its 0.829 'accuracy' measures agreement with the defect. Fixed in the "
+        "corpus and re-measured only by the v3 retrain.",
+        "invalid (label polarity defect)",
     ),
     "abstention": FamilyPolicy(
         "supported",

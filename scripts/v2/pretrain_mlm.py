@@ -106,7 +106,9 @@ def _batch(
         start = int(offsets[sample])
         length = min(int(lengths[sample]), seq)
         ids[row, :length] = torch.from_numpy(flat_ids[start : start + length].astype(np.int64))
-        positions[row, :length] = torch.from_numpy(flat_pos[start : start + length].astype(np.int64))
+        positions[row, :length] = torch.from_numpy(
+            flat_pos[start : start + length].astype(np.int64)
+        )
         blocks[row, :length] = torch.from_numpy(flat_block[start : start + length].astype(np.int64))
         attention[row, :length] = 1
     return {
@@ -216,7 +218,9 @@ class LazyRowSource:
         from src.v2.data import collate
 
         pool = self._dev if split == "dev" else self._train
-        family = self._families[int(torch.randint(0, len(self._families), (1,), generator=generator))]
+        family = self._families[
+            int(torch.randint(0, len(self._families), (1,), generator=generator))
+        ]
         rows = pool[family]
         index = torch.randint(0, len(rows), (batch,), generator=generator).tolist()
         collated = collate([rows[i] for i in index], self._tokenizer, max_len=seq)
@@ -244,9 +248,7 @@ class ShardBatchSource:
     ) -> None:
         from src.v2.tokens_corpus import TokenCorpus
 
-        self.corpus = TokenCorpus(
-            tokens_dir, dev_permille=dev_permille, check_sha256=check_sha256
-        )
+        self.corpus = TokenCorpus(tokens_dir, dev_permille=dev_permille, check_sha256=check_sha256)
         self.dev_seq = int(dev_seq)
         # One fixed dev list: a re-sampled dev set every eval makes the curve
         # non-comparable and consumes the training generator.
@@ -323,7 +325,9 @@ def mlm_mask(
     # The generator is CPU-owned; draw on CPU and move the mask to the token
     # device. (On CUDA, mixing a CPU generator with a CUDA tensor raises.)
     content = ids >= NUM_SPECIALS
-    selected = torch.bernoulli(torch.full(ids.shape, rate), generator=generator).bool().to(ids.device)
+    selected = (
+        torch.bernoulli(torch.full(ids.shape, rate), generator=generator).bool().to(ids.device)
+    )
     selected &= content
     labels[~selected] = -100
     if not selected.any():
@@ -494,9 +498,7 @@ def main() -> None:
     # overshoot a --tokens-target by ~16% at 512/1024/2048 with a 25% tail.
     avg_seq = plan_mean
     if len(seq_plan) > 1 and args.long_context_frac > 0:
-        avg_seq = (1.0 - args.long_context_frac) * plan_mean + (
-            args.long_context_frac * max_seq
-        )
+        avg_seq = (1.0 - args.long_context_frac) * plan_mean + (args.long_context_frac * max_seq)
 
     if not 0.0 <= args.long_context_frac <= 1.0:
         raise SystemExit("--long-context-frac must be in [0, 1]")
@@ -618,9 +620,7 @@ def main() -> None:
         print(f"[pretrain] resumed at step {start_step} (best dev {best_dev:.4f})")
 
     def autocast():
-        return torch.autocast(
-            device_type=device.type, dtype=amp_dtype, enabled=use_amp
-        )
+        return torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp)
 
     def dev_loss(batches: int) -> float:
         model.eval()
@@ -630,13 +630,15 @@ def main() -> None:
             for index in range(batches):
                 batch = {
                     key: value.to(device)
-                    for key, value in source.dev_batch(
-                        index, args.batch, source.dev_seq
-                    ).items()
+                    for key, value in source.dev_batch(index, args.batch, source.dev_seq).items()
                 }
                 masked, labels = mlm_mask(
-                    batch["input_ids"], tokenizer.pad_id, mask_id, config.vocab_size,
-                    generator, args.mask_rate,
+                    batch["input_ids"],
+                    tokenizer.pad_id,
+                    mask_id,
+                    config.vocab_size,
+                    generator,
+                    args.mask_rate,
                 )
                 with autocast():
                     hidden = train_model.encode(
@@ -672,9 +674,7 @@ def main() -> None:
                 # Dropout draws from the global RNG, not the sampler generator.
                 # Without these two states a resumed run is not bit-identical.
                 "torch_rng": torch.get_rng_state(),
-                "cuda_rng": (
-                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-                ),
+                "cuda_rng": (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None),
                 "mps_rng": (
                     torch.mps.get_rng_state()
                     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
@@ -717,13 +717,15 @@ def main() -> None:
         batch_source = layout_source if use_layout else source
         batch = {
             key: value.to(device)
-            for key, value in batch_source.sample(
-                args.batch, seq, generator, split="train"
-            ).items()
+            for key, value in batch_source.sample(args.batch, seq, generator, split="train").items()
         }
         masked, labels = mlm_mask(
-            batch["input_ids"], tokenizer.pad_id, mask_id, config.vocab_size,
-            generator, args.mask_rate,
+            batch["input_ids"],
+            tokenizer.pad_id,
+            mask_id,
+            config.vocab_size,
+            generator,
+            args.mask_rate,
         )
         with autocast():
             hidden = train_model.encode(

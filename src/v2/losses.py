@@ -92,9 +92,9 @@ def coral_loss(score_logits: Tensor, targets: Tensor, mask: Tensor) -> Tensor:
     level = (targets.float() * levels).round().clamp(0, levels)
     thresholds = torch.arange(levels, device=score_logits.device)
     binary = (level.unsqueeze(-1) > thresholds).float()
-    loss = F.binary_cross_entropy_with_logits(
-        score_logits.float(), binary, reduction="none"
-    ).mean(dim=-1)
+    loss = F.binary_cross_entropy_with_logits(score_logits.float(), binary, reduction="none").mean(
+        dim=-1
+    )
     return (loss * mask).sum() / mask.sum().clamp_min(1.0)
 
 
@@ -119,10 +119,13 @@ def asymmetric_loss(
             weight = weight * torch.where(
                 targets > 0.5, pos_weight.to(weight.dtype), torch.ones_like(weight)
             )
-    loss = -(
-        targets * torch.log(p_pos.clamp_min(1e-9))
-        + (1.0 - targets) * torch.log(p_neg.clamp_min(1e-9))
-    ) * weight
+    loss = (
+        -(
+            targets * torch.log(p_pos.clamp_min(1e-9))
+            + (1.0 - targets) * torch.log(p_neg.clamp_min(1e-9))
+        )
+        * weight
+    )
     if mask is not None:
         mask = mask.to(loss.dtype)
         return (loss * mask).sum() / mask.sum().clamp_min(1.0)

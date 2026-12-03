@@ -24,9 +24,7 @@ def make_corpus(root, docs, *, finished=True, digests=False):
         "docs": len(docs),
     }
     if digests:
-        entry["sha256"] = hashlib.sha256(
-            (shard_dir / "tokens_00000.bin").read_bytes()
-        ).hexdigest()
+        entry["sha256"] = hashlib.sha256((shard_dir / "tokens_00000.bin").read_bytes()).hexdigest()
     manifest = {
         "finished": finished,
         "tokens": int(stream.size),

@@ -1,6 +1,44 @@
 # Changelog
 
-## Unreleased — distillation data, label repair, review fixes
+## Unreleased — end-to-end hardening before the GPU run
+
+**Evaluation integrity**
+- Near-duplicate leakage: the exact-prefix split left thousands of cross-split
+  near-duplicates (exact Jaccard up to 0.96; HH-RLHF prompts with and without
+  the `Human:` prefix). v3 clusters rows by 5-gram MinHash (bottom-k sketch,
+  16x4 bands) and assigns each whole group to one split: 112,332 groups, 8,660
+  rows moved, **0 cross-split groups** on re-analysis.
+- 13-gram decontamination of train against dev+calib+test+ood: **9,469 rows
+  dropped (6.2%)**, **0 contaminated documents** remain.
+- New tools: `scripts/v2/near_dup.py` (MinHash report) and
+  `scripts/v2/decontaminate.py` (13-gram vs benchmark files or a held-out
+  split), wired as `make near-dup` / `make decontaminate`.
+- The MinHash sketch was sampling shingles **by position**, so variants of a long
+  document looked unrelated; it now keeps a bottom-k sketch, which is
+  sample-independent. Clustering uses band buckets rather than pair enumeration,
+  because a 300-row template group makes 45k pairs and the cap hid leakage.
+
+**Readiness / operations**
+- `scripts/v2/preflight.py`: one command that checks the tokenizer, the corpus,
+  the SFT splits, model forward/backward at 512/1024/2048, one MLM step, one SFT
+  step, and bundle save/verify/load/predict. It does not train and exits
+  non-zero on failure. `make preflight`.
+- Makefile rewritten for v3 (auto-detects `.venv`, `CORPUS`/`SFT_DATA`/`RUNS`),
+  with `data-status`, `preflight`, `distill`, `near-dup`, `decontaminate`,
+  `smoke`, `pilot` and `lint` targets.
+- `data_status` now gates on cross-split near-duplicate groups and prints the
+  near-duplicate and decontamination reports.
+
+**Policy honesty**
+- `src/v2/policy.py`: probability is **withheld** (it was "supported" and quoted
+  the invalid 0.829 accuracy). The reason now states the inverted-label defect,
+  and `predict --policy` no longer advertises the head.
+
+**Lint**
+- `ruff format` applied across the repo; `ruff check` is green (E501 is delegated
+  to the formatter, which cannot split long UI strings).
+
+## Distillation data, label repair, review fixes
 
 **P0 data defect fixed**
 - `probability` labels were **inverted**: `SUPPORTS` was mapped to

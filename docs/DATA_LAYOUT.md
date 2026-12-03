@@ -7,7 +7,7 @@ Two corpora, two jobs. Nothing here is a pretrained weight.
 | `data/rapport_corpus_1b/` | **pretraining**: 1,000,000,785 tokens, 872,650 docs, 21 `uint16` shards | 2.0 GB | Google Drive, `/content/drive/MyDrive/rapport_corpus_1b` |
 | `data/rapport_corpus/` | 300M pilot corpus (6 shards) | 600 MB | Google Drive, `/content/drive/MyDrive/rapport_corpus` |
 | `data/v2/` | **real SFT corpus**: 206,461 rows, 5 splits | 136 MB | this repo |
-| `data/v3/` | **SFT for the v3 run**: real rows + 16,044 verified distillation rows (10%) | 138 MB | this repo |
+| `data/v3/` | **SFT for the v3 run**: real rows + 15,871 verified distillation rows (10%), near-dup-safe split | 136 MB | this repo |
 
 The 1B corpus is ~2 GB, so it is not committed. Mount Drive, or copy it to a
 local NVMe before training:
@@ -45,12 +45,12 @@ rapport_corpus_1b/
 
 ```
 data/v3/
-  train.parquet        160,441 rows = 144,397 real + 16,044 synthetic
-  dev.parquet           20,726 rows (real only, checkpoint selection)
-  calib.parquet         20,531 rows (real only, calibration)
-  test.parquet          16,790 rows (real only, held-out report)
-  ood.parquet            4,017 rows (real only, shift test)
-  distill.parquet       16,044 rows (the synthetic subset, on its own)
+  train.parquet        158,713 rows = 142,842 real + 15,871 synthetic
+  dev.parquet           18,513 rows (real only, checkpoint selection)
+  calib.parquet         17,873 rows (real only, calibration)
+  test.parquet          14,363 rows (real only, held-out report)
+  ood.parquet            3,401 rows (real only, shift test)
+  distill.parquet       15,871 rows (the synthetic subset, on its own)
   manifest.json         counts, provenance, caps, label fixes, verification
   distill_report.json   generator-level statistics
   README.md             generated corpus card
@@ -58,6 +58,14 @@ data/v3/
 
 Per-row provenance fields: `synthetic`, `provenance` (`programmatic:<generator>`
 or `teacher`), `verified_by`, and `label_fix` (on repaired probability rows).
+
+Splits are **near-duplicate safe**: the v2 corpus keyed splits on an exact
+document prefix, which left thousands of cross-split near-duplicates (up to
+0.96 Jaccard). v3 clusters rows by 5-gram MinHash and assigns each whole cluster
+to one split; the rebuilt corpus reports **0 cross-split groups**. Train rows
+that share a 13-gram with any evaluation split are dropped (9,469 rows, 6.2%),
+so `scripts/v2/decontaminate.py` reports **0 contaminated documents**. Both are
+re-checkable with `make near-dup` and `make decontaminate`.
 
 **Important:** the v2 builder inverted the probability polarity. All 34,216
 probability rows across the five splits are repaired with `gold = 1 - gold`, and

@@ -262,6 +262,14 @@ Reference corpus: **206,461 rows** — train 144,397 / dev 20,726 / calib 20,531
 test 16,790 / OOD 4,017. Zero document groups straddle splits; zero test
 passages overlap train.
 
+**v3 re-split (near-duplicate safe):** the same 206,461 rows, clustered by
+5-gram MinHash so that a near-duplicate cannot straddle a split (the exact-prefix
+key left thousands of cross-split near-duplicates, up to 0.96 Jaccard), then
+dropping train rows that share a 13-gram with an evaluation split (9,469 rows).
+Result: train 158,713 / dev 18,513 / calib 17,873 / test 14,363 / OOD 3,401, with
+**0 cross-split groups** and **0 contaminated documents**. v3 metrics are
+measured on these sets.
+
 Sources: `cais/mmlu` auxiliary_train, `Anthropic/hh-rlhf`,
 `nvidia/HelpSteer2`, `copenlu/fever_gold_evidence`, `rajpurkar/squad_v2`,
 `nvidia/Aegis-AI-Content-Safety-Dataset-2.0`. FEVER and SQuAD 2.0 are

@@ -23,7 +23,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Iterator
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -31,9 +31,7 @@ import numpy as np  # noqa: E402
 
 from src.v2.tokenizer import V2Tokenizer  # noqa: E402
 
-PII = re.compile(
-    r"[\w.+-]+@[\w-]+\.[\w.-]+|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]?){13,19}\b"
-)
+PII = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]?){13,19}\b")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SPACE = re.compile(r"[ \t]+")
 BLANKLINES = re.compile(r"\n{3,}")
@@ -86,7 +84,7 @@ def chunks(text: str, max_words: int = 1200) -> Iterator[str]:
         return
     step = max_words
     for start in range(0, len(words), step):
-        piece = " ".join(words[start:start + step])
+        piece = " ".join(words[start : start + step])
         if len(piece.split()) >= 200:
             yield piece
 
@@ -136,9 +134,7 @@ def iter_fineweb(skip_docs: int = 0) -> Iterator[str]:
 def iter_wikipedia(skip_docs: int = 0) -> Iterator[str]:
     from datasets import load_dataset
 
-    dataset = load_dataset(
-        "wikimedia/wikipedia", "20231101.en", streaming=True, split="train"
-    )
+    dataset = load_dataset("wikimedia/wikipedia", "20231101.en", streaming=True, split="train")
     for index, record in enumerate(dataset):
         if index < skip_docs:
             continue
@@ -198,9 +194,7 @@ def iter_pes2o(skip_docs: int = 0) -> Iterator[str]:
 def iter_arxiv(skip_docs: int = 0) -> Iterator[str]:
     from datasets import load_dataset
 
-    dataset = load_dataset(
-        "emozilla/dolma-v1_7-arxiv", "default", streaming=True, split="train"
-    )
+    dataset = load_dataset("emozilla/dolma-v1_7-arxiv", "default", streaming=True, split="train")
     for index, record in enumerate(dataset):
         if index < skip_docs:
             continue
@@ -212,9 +206,7 @@ def iter_arxiv(skip_docs: int = 0) -> Iterator[str]:
 def iter_gutenberg(skip_docs: int = 0) -> Iterator[str]:
     from datasets import load_dataset
 
-    dataset = load_dataset(
-        "sedthh/gutenberg_english", "default", streaming=True, split="train"
-    )
+    dataset = load_dataset("sedthh/gutenberg_english", "default", streaming=True, split="train")
     for index, record in enumerate(dataset):
         if index < skip_docs:
             continue
@@ -226,9 +218,7 @@ def iter_gutenberg(skip_docs: int = 0) -> Iterator[str]:
 def iter_openwebmath(skip_docs: int = 0) -> Iterator[str]:
     from datasets import load_dataset
 
-    dataset = load_dataset(
-        "open-web-math/open-web-math", "default", streaming=True, split="train"
-    )
+    dataset = load_dataset("open-web-math/open-web-math", "default", streaming=True, split="train")
     for index, record in enumerate(dataset):
         if index < skip_docs:
             continue

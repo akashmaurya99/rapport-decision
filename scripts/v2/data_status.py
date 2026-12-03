@@ -123,6 +123,26 @@ def check_sft(directory: str, failures: list[str]) -> None:
         audit = (distill.get("shortcut_audit") or {}).get("rules") or {}
         for name, payload in audit.items():
             print(f"  shortcut {name}: {payload}")
+    resplit = manifest.get("near_dup_resplit") or {}
+    if resplit:
+        print(
+            f"  split: {resplit.get('method')} clusters={resplit.get('clusters')} "
+            f"moved={resplit.get('rows_moved')} largest={resplit.get('largest_cluster')}"
+        )
+    report_path = os.path.join(directory, "near_dup_report.json")
+    if os.path.isfile(report_path):
+        report = json.loads(open(report_path).read())
+        print(
+            f"  near-dup: cross_split_groups={report.get('cross_split_groups')} "
+            f"same_split_groups={report.get('same_split_groups')} "
+            f"rate={report.get('near_duplicate_rate')}"
+        )
+        if int(report.get("cross_split_groups", 0)) > 0:
+            failures.append(
+                f"{directory}: {report['cross_split_groups']} near-duplicate groups straddle splits"
+            )
+    else:
+        print("  near-dup: no report (run `make near-dup`)")
     fixes = manifest.get("label_fixes") or {}
     if fixes:
         print(f"  label fixes: {fixes}")

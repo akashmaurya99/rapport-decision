@@ -40,6 +40,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+# `ruff format` owns line width. E501 only fires on long UI/HTML strings and
+# docstring lines that the formatter cannot split, so keeping it would mean
+# hand-wrapping literals for no benefit.
+ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.11"

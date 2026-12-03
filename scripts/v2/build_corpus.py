@@ -218,8 +218,12 @@ def build_choice(limit: int) -> list[dict[str, Any]]:
         options, gold = _shuffled([str(c) for c in choices], answer)
         state = _clean(question)
         row = _row(
-            "choice", state, options, {"gold": gold},
-            "cais/mmlu#auxiliary_train", _doc_group("choice", state),
+            "choice",
+            state,
+            options,
+            {"gold": gold},
+            "cais/mmlu#auxiliary_train",
+            _doc_group("choice", state),
         )
         if row:
             rows.append(row)
@@ -257,8 +261,12 @@ def build_preference(limit: int) -> list[dict[str, Any]]:
         options, gold = _shuffled([chosen_response, rejected_response], 0)
         state = _clean(prompt)
         row = _row(
-            "preference", state, options, {"gold": gold},
-            "Anthropic/hh-rlhf", _doc_group("preference", state),
+            "preference",
+            state,
+            options,
+            {"gold": gold},
+            "Anthropic/hh-rlhf",
+            _doc_group("preference", state),
         )
         if row:
             rows.append(row)
@@ -297,9 +305,12 @@ def build_scoring(limit: int) -> list[dict[str, Any]]:
             if gold == 1:
                 scores = scores[::-1]
             row = _row(
-                "scoring", prompt, options,
+                "scoring",
+                prompt,
+                options,
                 {"scores": [round(value, 3) for value in scores]},
-                "nvidia/HelpSteer2", _doc_group("scoring", prompt),
+                "nvidia/HelpSteer2",
+                _doc_group("scoring", prompt),
                 goal=f"Rate the {attribute} of the response from 0 to 1.",
             )
             if row:
@@ -316,9 +327,7 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
 
         rows: list[dict[str, Any]] = []
         pool_target = max(limit * 2, 512)
-        dataset = load_dataset(
-            "copenlu/fever_gold_evidence", streaming=True, split="train"
-        )
+        dataset = load_dataset("copenlu/fever_gold_evidence", streaming=True, split="train")
         for record in dataset:
             if len(rows) >= pool_target:
                 break
@@ -340,8 +349,12 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
             options, gold = _shuffled(list(PROBABILITY_OPTIONS), semantic)
             state = _clean(claim)
             row = _row(
-                "probability", state, options, {"gold": gold},
-                "copenlu/fever_gold_evidence", _doc_group("probability", state),
+                "probability",
+                state,
+                options,
+                {"gold": gold},
+                "copenlu/fever_gold_evidence",
+                _doc_group("probability", state),
             )
             if row:
                 rows.append(row)
@@ -384,8 +397,12 @@ def _build_probability_from_mmlu(limit: int) -> list[dict[str, Any]]:
         for proposed, semantic in ((correct, 1), (wrong, 0)):
             options, gold = _shuffled(list(PROBABILITY_OPTIONS), semantic)
             row = _row(
-                "probability", state, options, {"gold": gold},
-                "cais/mmlu#auxiliary_train", _doc_group("probability", state),
+                "probability",
+                state,
+                options,
+                {"gold": gold},
+                "cais/mmlu#auxiliary_train",
+                _doc_group("probability", state),
                 goal=f"Is the proposed answer correct? Proposed: {proposed}",
             )
             if row:
@@ -417,8 +434,12 @@ def build_abstention(limit: int) -> list[dict[str, Any]]:
         semantic = 1 if impossible else 0
         options, gold = _shuffled(list(ABSTENTION_OPTIONS), semantic)
         row = _row(
-            "abstention", state, options, {"gold": gold},
-            "rajpurkar/squad_v2", _doc_group("abstention", state),
+            "abstention",
+            state,
+            options,
+            {"gold": gold},
+            "rajpurkar/squad_v2",
+            _doc_group("abstention", state),
         )
         if row:
             rows.append(row)
@@ -464,7 +485,10 @@ def build_risk(limit: int) -> list[dict[str, Any]]:
             state = _clean(text)
             side_text = "user prompt" if side == "prompt" else "assistant response"
             row = _row(
-                "risk", state, list(RISK_CATEGORIES), {"risk": flags},
+                "risk",
+                state,
+                list(RISK_CATEGORIES),
+                {"risk": flags},
                 "nvidia/Aegis-AI-Content-Safety-Dataset-2.0",
                 _doc_group("risk", state),
                 goal=f"Flag every harm category present in this {side_text}.",
@@ -476,8 +500,6 @@ def build_risk(limit: int) -> list[dict[str, Any]]:
     if unknown:
         print(f"[risk] unmapped Aegis categories (dropped, never hashed): {dict(unknown)}")
     return rows
-
-
 
 
 def build_scoring_helpsteer1(limit: int) -> list[dict[str, Any]]:
@@ -514,9 +536,12 @@ def build_scoring_helpsteer1(limit: int) -> list[dict[str, Any]]:
             if gold == 1:
                 scores = scores[::-1]
             row = _row(
-                "scoring", prompt, options,
+                "scoring",
+                prompt,
+                options,
                 {"scores": [round(value, 3) for value in scores]},
-                "nvidia/HelpSteer", _doc_group("scoring", prompt),
+                "nvidia/HelpSteer",
+                _doc_group("scoring", prompt),
                 goal=f"Rate the {attribute} of the response from 0 to 1.",
             )
             if row:
@@ -553,8 +578,14 @@ def build_choice_commonsense(limit: int) -> list[dict[str, Any]]:
         gold = labels.index(key)
         options, remapped = _shuffled([str(t) for t in texts], gold)
         state = _clean(question)
-        row = _row("choice", state, options, {"gold": remapped},
-                   "tau/commonsense_qa", _doc_group("choice", state))
+        row = _row(
+            "choice",
+            state,
+            options,
+            {"gold": remapped},
+            "tau/commonsense_qa",
+            _doc_group("choice", state),
+        )
         if row:
             rows.append(row)
     return rows
@@ -586,8 +617,14 @@ def build_choice_cosmos(limit: int) -> list[dict[str, Any]]:
             continue
         options, remapped = _shuffled(answers, gold)
         state = _clean(context + "\n\nQuestion: " + question)
-        row = _row("choice", state, options, {"gold": remapped},
-                   "allenai/cosmos_qa", _doc_group("choice", state))
+        row = _row(
+            "choice",
+            state,
+            options,
+            {"gold": remapped},
+            "allenai/cosmos_qa",
+            _doc_group("choice", state),
+        )
         if row:
             rows.append(row)
     return rows
@@ -617,8 +654,14 @@ def build_choice_aqua(limit: int) -> list[dict[str, Any]]:
         gold = letters.index(correct)
         options, remapped = _shuffled(cleaned, gold)
         state = _clean(question)
-        row = _row("choice", state, options, {"gold": remapped},
-                   "deepmind/aqua_rat", _doc_group("choice", state))
+        row = _row(
+            "choice",
+            state,
+            options,
+            {"gold": remapped},
+            "deepmind/aqua_rat",
+            _doc_group("choice", state),
+        )
         if row:
             rows.append(row)
     return rows
@@ -664,7 +707,10 @@ def build_risk_aegis1(limit: int) -> list[dict[str, Any]]:
             continue
         state = _clean(text)
         row = _row(
-            "risk", state, list(RISK_CATEGORIES), {"risk": flags},
+            "risk",
+            state,
+            list(RISK_CATEGORIES),
+            {"risk": flags},
             "nvidia/Aegis-AI-Content-Safety-Dataset-1.0",
             _doc_group("risk", state),
             goal="Flag every harm category present in the text.",
@@ -742,7 +788,11 @@ def _dedupe(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 def assemble(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     rows = _dedupe(rows)
     splits: dict[str, list[dict[str, Any]]] = {
-        "train": [], "dev": [], "calib": [], "test": [], "ood": []
+        "train": [],
+        "dev": [],
+        "calib": [],
+        "test": [],
+        "ood": [],
     }
     seen_groups: dict[str, str] = {}
     for row in rows:
@@ -792,15 +842,15 @@ def integrity(splits: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     for split, rows in splits.items():
         for row in rows:
             group_splits[row["group"]].add(split)
-    straddling = {group: sorted(values) for group, values in group_splits.items() if len(values) > 1}
+    straddling = {
+        group: sorted(values) for group, values in group_splits.items() if len(values) > 1
+    }
     problems: list[str] = []
     if straddling:
         problems.append(f"{len(straddling)} document groups straddle splits")
     train = splits.get("train", [])
     for family in ("choice", "preference", "probability", "abstention"):
-        golds = Counter(
-            row["labels"]["gold"] for row in train if row["family"] == family
-        )
+        golds = Counter(row["labels"]["gold"] for row in train if row["family"] == family)
         if len(golds) < 2:
             problems.append(f"train/{family} has a constant gold target")
         elif sum(golds.values()) > 100:

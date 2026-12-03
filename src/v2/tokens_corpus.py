@@ -227,8 +227,7 @@ class TokenCorpus:
         cached = self._window_tables.get(seq)
         if cached is None:
             per_shard = [
-                (len(self._tokens(index)) + seq - 1) // seq
-                for index in range(len(self.shards))
+                (len(self._tokens(index)) + seq - 1) // seq for index in range(len(self.shards))
             ]
             table = np.zeros(len(per_shard) + 1, dtype=np.int64)
             np.cumsum(per_shard, out=table[1:])
@@ -289,6 +288,17 @@ class TokenCorpus:
             doc = np.searchsorted(ends, positions, side="right")
             blocks[row, :length] = doc - doc[0] + 1
         return {"input_ids": ids, "attention_mask": attention, "block_ids": blocks}
+
+    def document(self, doc_id: int) -> np.ndarray:
+        """Token ids of one document (used by the near-duplicate analyser)."""
+        if not 0 <= doc_id < self.num_docs:
+            raise IndexError(f"doc {doc_id} outside [0, {self.num_docs})")
+        shard = int(np.searchsorted(self._doc_cum, doc_id, side="right") - 1)
+        doc = doc_id - int(self._doc_cum[shard])
+        ends = self._doc_ends(shard)
+        start = 0 if doc == 0 else int(ends[doc - 1])
+        stop = int(ends[doc])
+        return np.asarray(self._tokens(shard)[start:stop])
 
     def dev_documents(self, limit: int, rng: np.random.Generator) -> np.ndarray:
         """A fixed, sorted list of held-out document ids (sampled once)."""

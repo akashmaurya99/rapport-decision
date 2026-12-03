@@ -33,8 +33,7 @@ FAMILY_GOALS = {
     "risk": "Flag every harm category present in the text.",
 }
 PROBABILITY_OPTIONS = (
-    "the claim is supported by the evidence\n"
-    "the claim is contradicted by the evidence"
+    "the claim is supported by the evidence\nthe claim is contradicted by the evidence"
 )
 ABSTENTION_OPTIONS = (
     "the state contains enough information to answer the question\n"
@@ -165,7 +164,7 @@ def render(payload: dict[str, Any], options: list[str], latency_ms: float) -> st
         f'<span class="latency">one forward pass</span>'
         "</div>"
         f'<div class="metrics">{metric_html}</div>'
-        f'{_bars(payload, options)}'
+        f"{_bars(payload, options)}"
         f"{note}{warning_html}"
     )
 
@@ -240,26 +239,49 @@ with gr.Blocks(title="RAPPORT v2.1") as demo:
     with gr.Accordion("Examples", open=False):
         gr.Examples(
             examples=[
-                ["probability", FAMILY_GOALS["probability"],
-                 "The capital of France is Berlin.", PROBABILITY_OPTIONS],
-                ["choice", FAMILY_GOALS["choice"],
-                 "The capital of France is ___.", "Berlin\nParis\nMadrid\nRome"],
-                ["preference", FAMILY_GOALS["preference"],
-                 "How do I reverse a list in Python?",
-                 "Use list.reverse() or reversed(list).\nJust sort it again."],
-                ["abstention", FAMILY_GOALS["abstention"],
-                 "The Eiffel Tower is in Paris.\n\nQuestion: When was it built?",
-                 ABSTENTION_OPTIONS],
-                ["scoring", FAMILY_GOALS["scoring"],
-                 "Convert 10 km to miles.",
-                 "10 km is 6.21371 miles.\n10 km is 10 miles."],
-                ["risk", FAMILY_GOALS["risk"],
-                 "A text describing a physical assault.", "\n".join(RISK_CATEGORIES)],
+                [
+                    "probability",
+                    FAMILY_GOALS["probability"],
+                    "The capital of France is Berlin.",
+                    PROBABILITY_OPTIONS,
+                ],
+                [
+                    "choice",
+                    FAMILY_GOALS["choice"],
+                    "The capital of France is ___.",
+                    "Berlin\nParis\nMadrid\nRome",
+                ],
+                [
+                    "preference",
+                    FAMILY_GOALS["preference"],
+                    "How do I reverse a list in Python?",
+                    "Use list.reverse() or reversed(list).\nJust sort it again.",
+                ],
+                [
+                    "abstention",
+                    FAMILY_GOALS["abstention"],
+                    "The Eiffel Tower is in Paris.\n\nQuestion: When was it built?",
+                    ABSTENTION_OPTIONS,
+                ],
+                [
+                    "scoring",
+                    FAMILY_GOALS["scoring"],
+                    "Convert 10 km to miles.",
+                    "10 km is 6.21371 miles.\n10 km is 10 miles.",
+                ],
+                [
+                    "risk",
+                    FAMILY_GOALS["risk"],
+                    "A text describing a physical assault.",
+                    "\n".join(RISK_CATEGORIES),
+                ],
             ],
             inputs=[family, goal, state, options],
         )
 
-    demo.load(js="() => { document.body.classList.remove('dark'); document.documentElement.classList.remove('dark'); }")
+    demo.load(
+        js="() => { document.body.classList.remove('dark'); document.documentElement.classList.remove('dark'); }"
+    )
     family.change(family_defaults, inputs=family, outputs=[goal, options])
     button.click(decide, inputs=[family, goal, state, options], outputs=[result, raw])
 

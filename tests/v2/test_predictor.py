@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
 from src.v2.config import RISK_CATEGORIES
 from src.v2.model import RapportV2
