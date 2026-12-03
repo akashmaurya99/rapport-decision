@@ -125,7 +125,7 @@ def iter_wikipedia(skip_docs: int = 0) -> Iterator[str]:
     from datasets import load_dataset
 
     dataset = load_dataset(
-        "wikipedia", "20220301.en", streaming=True, split="train"
+        "wikimedia/wikipedia", "20231101.en", streaming=True, split="train"
     )
     for index, record in enumerate(dataset):
         if index < skip_docs:
@@ -135,10 +135,10 @@ def iter_wikipedia(skip_docs: int = 0) -> Iterator[str]:
             yield text[:80_000]
 
 
-def iter_pg19(skip_docs: int = 0) -> Iterator[str]:
+def iter_openwebtext(skip_docs: int = 0) -> Iterator[str]:
     from datasets import load_dataset
 
-    dataset = load_dataset("deepmind/pg19", streaming=True, split="train")
+    dataset = load_dataset("Skylion007/openwebtext", streaming=True, split="train")
     for index, record in enumerate(dataset):
         if index < skip_docs:
             continue
@@ -150,8 +150,8 @@ def iter_pg19(skip_docs: int = 0) -> Iterator[str]:
 SOURCES = {
     "domain": (iter_domain, "v3-domain"),
     "fineweb": (iter_fineweb, "HuggingFaceFW/fineweb-edu sample-100BT (ODC-BY-1.0)"),
-    "wikipedia": (iter_wikipedia, "wikipedia 20220301.en (CC-BY-SA-4.0)"),
-    "pg19": (iter_pg19, "deepmind/pg19 (Apache-2.0)"),
+    "wikipedia": (iter_wikipedia, "wikimedia/wikipedia 20231101.en (CC-BY-SA-4.0)"),
+    "openwebtext": (iter_openwebtext, "Skylion007/openwebtext (CC0 packaging)"),
 }
 
 
@@ -283,7 +283,7 @@ def main() -> None:
     parser.add_argument("--domain-quota", type=int, default=75_000_000)
     parser.add_argument("--fineweb-quota", type=int, default=120_000_000)
     parser.add_argument("--wikipedia-quota", type=int, default=60_000_000)
-    parser.add_argument("--pg19-quota", type=int, default=45_000_000)
+    parser.add_argument("--openwebtext-quota", type=int, default=90_000_000)
     args = parser.parse_args()
 
     out = Path(args.out)
@@ -295,7 +295,7 @@ def main() -> None:
         ("domain", args.domain_quota),
         ("fineweb", args.fineweb_quota),
         ("wikipedia", args.wikipedia_quota),
-        ("pg19", args.pg19_quota),
+        ("openwebtext", args.openwebtext_quota),
     ]
     for name, quota in plan:
         if writer.tokens >= args.target_tokens:
