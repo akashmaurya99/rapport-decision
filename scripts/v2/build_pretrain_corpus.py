@@ -79,6 +79,18 @@ def head_tail(text: str, max_words: int = 1200) -> str:
     return " ".join(words[:head] + ["…"] + words[-tail:])
 
 
+def chunks(text: str, max_words: int = 1200) -> Iterator[str]:
+    words = text.split()
+    if len(words) <= max_words:
+        yield text
+        return
+    step = max_words
+    for start in range(0, len(words), step):
+        piece = " ".join(words[start:start + step])
+        if len(piece.split()) >= 200:
+            yield piece
+
+
 def doc_hash(text: str) -> bytes:
     return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
 
@@ -147,11 +159,113 @@ def iter_openwebtext(skip_docs: int = 0) -> Iterator[str]:
             yield text
 
 
+def _strip_gutenberg(text: str) -> str:
+    start = text.find("*** START OF")
+    end = text.find("*** END OF")
+    if start >= 0:
+        text = text[start:]
+    if end >= 0:
+        text = text[:end]
+    return text
+
+
+def iter_pg19(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset("emozilla/pg19", "default", streaming=True, split="train")
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield from chunks(_strip_gutenberg(text))
+
+
+def iter_pes2o(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "NoahEJ/peS2o-over-2048-tokens", "default", streaming=True, split="train"
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield from chunks(text)
+
+
+def iter_arxiv(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "emozilla/dolma-v1_7-arxiv", "default", streaming=True, split="train"
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield from chunks(text)
+
+
+def iter_gutenberg(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "sedthh/gutenberg_english", "default", streaming=True, split="train"
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("TEXT")
+        if isinstance(text, str):
+            yield from chunks(_strip_gutenberg(text))
+
+
+def iter_openwebmath(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "open-web-math/open-web-math", "default", streaming=True, split="train"
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield from chunks(text)
+
+
+def iter_s2orc(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "AlgorithmicResearchGroup/s2orc_full",
+        "default",
+        streaming=True,
+        split="train",
+        columns=["text"],
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield from chunks(text)
+
+
 SOURCES = {
     "domain": (iter_domain, "v3-domain"),
     "fineweb": (iter_fineweb, "HuggingFaceFW/fineweb-edu sample-100BT (ODC-BY-1.0)"),
     "wikipedia": (iter_wikipedia, "wikimedia/wikipedia 20231101.en (CC-BY-SA-4.0)"),
     "openwebtext": (iter_openwebtext, "Skylion007/openwebtext (CC0 packaging)"),
+    "pg19": (iter_pg19, "emozilla/pg19 (Apache-2.0)"),
+    "pes2o": (iter_pes2o, "NoahEJ/peS2o-over-2048-tokens (ODC-BY inherited)"),
+    "arxiv": (iter_arxiv, "emozilla/dolma-v1_7-arxiv (ODC-BY)"),
+    "gutenberg": (iter_gutenberg, "sedthh/gutenberg_english (MIT)"),
+    "openwebmath": (iter_openwebmath, "open-web-math/open-web-math (ODC-BY)"),
+    "s2orc": (iter_s2orc, "AlgorithmicResearchGroup/s2orc_full (ODC-BY)"),
 }
 
 
@@ -182,6 +296,7 @@ class ShardWriter:
         self.tokens = int(self.manifest.get("tokens", 0))
         self.docs = int(self.manifest.get("docs", 0))
         self.seen_hashes = set()
+        self.seen_prefix = set()
 
     def _load_manifest(self) -> dict:
         if self.manifest_path.is_file():
@@ -215,13 +330,15 @@ class ShardWriter:
         if not quality_ok(text):
             return False
         key = doc_hash(text)
-        if key in self.seen_hashes:
+        prefix = doc_hash(text[:256])
+        if key in self.seen_hashes or prefix in self.seen_prefix:
             return False
         ids = self.tok.encode_text(head_tail(text, 1200))
         if not ids:
             return False
         ids = ids[:2048]
         self.seen_hashes.add(key)
+        self.seen_prefix.add(prefix)
         self.buffer.extend(int(i) for i in ids)
         self.buffer.append(int(self.tok.sep_id))
         self.doc_ends.append(len(self.buffer))
@@ -284,6 +401,12 @@ def main() -> None:
     parser.add_argument("--fineweb-quota", type=int, default=120_000_000)
     parser.add_argument("--wikipedia-quota", type=int, default=60_000_000)
     parser.add_argument("--openwebtext-quota", type=int, default=90_000_000)
+    parser.add_argument("--pg19-quota", type=int, default=0)
+    parser.add_argument("--pes2o-quota", type=int, default=0)
+    parser.add_argument("--arxiv-quota", type=int, default=0)
+    parser.add_argument("--gutenberg-quota", type=int, default=0)
+    parser.add_argument("--openwebmath-quota", type=int, default=0)
+    parser.add_argument("--s2orc-quota", type=int, default=0)
     args = parser.parse_args()
 
     out = Path(args.out)
@@ -296,7 +419,14 @@ def main() -> None:
         ("fineweb", args.fineweb_quota),
         ("wikipedia", args.wikipedia_quota),
         ("openwebtext", args.openwebtext_quota),
+        ("pg19", args.pg19_quota),
+        ("pes2o", args.pes2o_quota),
+        ("arxiv", args.arxiv_quota),
+        ("gutenberg", args.gutenberg_quota),
+        ("openwebmath", args.openwebmath_quota),
+        ("s2orc", args.s2orc_quota),
     ]
+    plan = [(name, quota) for name, quota in plan if quota > 0]
     for name, quota in plan:
         if writer.tokens >= args.target_tokens:
             break
