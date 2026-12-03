@@ -903,6 +903,7 @@ def ingest_teacher(
             stats["invalid"] += 1
             continue
         probs = record.get("teacher_probs")
+        checked = False
         if require_agreement and isinstance(probs, list) and probs:
             try:
                 values = [float(value) for value in probs]
@@ -916,6 +917,10 @@ def ingest_teacher(
             if best != row["labels"].get("gold"):
                 stats["disagreement"] += 1
                 continue
+            checked = True
+        # Be explicit: a hard teacher label with no probabilities was not checked
+        # against anything, so it must not claim "agreement".
+        row["verified_by"] = "teacher:agreement" if checked else "teacher:label_only"
         row["provenance"] = "teacher"
         kept.append(row)
         stats["kept"] += 1

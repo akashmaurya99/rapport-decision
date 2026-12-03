@@ -185,6 +185,9 @@ def test_teacher_ingest_refuses_risk_and_disagreement():
     assert stats["forbidden_family"] == 1
     assert stats["disagreement"] == 1
     assert rows[0]["provenance"] == "teacher"
+    assert rows[0]["verified_by"] == "teacher:agreement"
+    unchecked, _ = D.ingest_teacher([{k: v for k, v in good.items() if k != "teacher_probs"}])
+    assert unchecked[0]["verified_by"] == "teacher:label_only"
 
 
 def test_plan_budget_respects_both_caps():
