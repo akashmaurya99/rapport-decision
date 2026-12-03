@@ -1,0 +1,88 @@
+# RAPPORT v3 (1B-token) recipe for a single rented RTX 4090 (24 GB).
+#
+# No pretrained weights anywhere: the tokenizer and the MLM stage are trained
+# from scratch on corpus v3. The numbers below are the *planned* run; the
+# `smoke_test` gate must pass before paying for the full run.
+
+model:
+  vocab_size: 16384         # read back from tokenizer.json
+  d_model: 512
+  n_layers: 12
+  n_heads: 8
+  ffn_hidden: 1408
+  dropout: 0.1
+  max_len: 2048             # scoring budget; per-family budgets live in src/v2/data.py
+  parameters: 49637382      # ~49.6M, 1B tokens is ~20 tokens/parameter
+
+corpus:
+  source: rapport_corpus_1b            # built on Colab CPU, stored on Drive
+  manifest_tokens: 1000000785
+  documents: 872650
+  shards: 21                          # uint16, 50M tokens each (last two partial)
+  size_gb: 2.0
+  copy_to_local_nvme: true            # do NOT train from the Drive FUSE mount
+  dev_permille: 15                    # ~1.5% of windows held out for dev loss
+  limitations:
+    - "exact + 256-char-prefix dedup only; no MinHash/SimHash"
+    - "no 13-gram benchmark decontamination"
+    - "academic mirrors (peS2o / Dolma-arXiv / S2ORC) overlap; train ~1 epoch"
+    - "domain share 1.5%; behaviour comes from SFT, not MLM"
+
+pretrain:
+  script: scripts.v2.pretrain_mlm
+  command: >
+    python -m scripts.v2.pretrain_mlm
+    --tokens-dir /data/rapport_corpus_1b
+    --tokenizer /data/rapport_corpus_1b/input/tokenizer
+    --out runs/v3/pretrain.pt
+    --tokens-target 1000000000
+    --batch 24 --accum 3
+    --seq-plan "512:0.35,1024:0.25,2048:0.40"
+    --long-context-frac 0.25
+    --lr 6.0e-4 --warmup 1000
+    --dtype bfloat16 --compile
+    --eval-every 500 --eval-batches 32 --log-every 25 --save-every 250
+  tokens_per_step: 90288       # 24 x 3 sequences x 1254 mean tokens
+  optimizer_steps: 11075       # ceil(1e9 / 90288)
+  effective_batch_tokens: "36.8k @512 / 73.7k @1024 / 147k @2048"
+  memory_note: "13 GB at 1024; 2048 is the peak -- keep batch 8 per micro-batch at 2048 if OOM"
+  expected_wall_clock_hours: "4-6"
+  expected_cost_usd: "3-6"
+
+sft:
+  script: scripts.v2.train_sft
+  command: >
+    python -m scripts.v2.train_sft
+    --data-dir data/v3 --tokenizer /data/rapport_corpus_1b/input/tokenizer
+    --init runs/v3/pretrain-best.pt --out runs/v3/sft
+    --epochs 3 --batch 16 --accum 4 --lr 3.0e-4 --head-lr 1.0e-3
+    --dtype bfloat16
+    --family-weights "choice=2.0,scoring=1.5,risk=1.5"
+    --eval-every 250 --patience 4
+  per_family_max_len:
+    probability: 384
+    abstention: 640
+    choice: 1024
+    preference: 1024
+    risk: 1024
+    scoring: 2048
+
+smoke_test:
+  budget_minutes: 30
+  cost_usd: "<= 0.50"
+  must_pass:
+    - "corpus copies to local NVMe and manifest verifies (21 shards, 1.000B tokens)"
+    - "1 step at 512, 1024 and 2048 each without OOM; peak VRAM <= 21 GB"
+    - "throughput >= 80k tok/s @512 and >= 55k tok/s @2048 with --compile"
+    - "loss starts near ln(16384)=9.70 and falls for 50 steps"
+    - "kill after a checkpoint, resume, and reproduce the next 3 losses exactly"
+    - "dev loss at 2048 is finite and does not increase while the LR warms up"
+  then:
+    - "run the 300M pilot first (corpus rapport_corpus), compare against v2.1"
+    - "only scale to the 1B run if the pilot beats v2.1 on choice/scoring/risk"
+
+pilot:
+  corpus: rapport_corpus            # 300M tokens, 6 shards
+  pretrain_tokens_target: 300000000
+  expected_wall_clock_hours: "2-3"
+  expected_cost_usd: "1-2"

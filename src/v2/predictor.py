@@ -25,7 +25,7 @@ from .config import (
     V2Config,
 )
 from .bundle import has_checksums, verify_checksums, write_checksums
-from .data import encode_decision
+from .data import encode_decision, family_max_len
 from .policy import as_dict as policy_dict
 from .policy import family_policy
 from .tokenizer import V2Tokenizer
@@ -206,7 +206,7 @@ class Predictor:
                 request.state,
                 request.options,
                 self.tokenizer,
-                self.config.max_len,
+                family_max_len(request.family),
             )
             for request in requests
         ]

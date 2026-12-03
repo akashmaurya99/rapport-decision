@@ -156,6 +156,67 @@ Declared risk taxonomy (one table, no hashing):
 
 ---
 
+## 6.1 Pretraining at scale: corpus v3 (1B tokens) and the sharded loader
+
+The 1B corpus is a **flat, pre-tokenised stream**, not a table of rows.
+`scripts/v2/build_pretrain_corpus.py` writes immutable `uint16` shards of 50M
+tokens, `[SEP]` between documents, and a `docs_*.npy` array of cumulative
+document ends. Tokenisation therefore happens once, on CPU, and the GPU loop is
+pure matmul.
+
+`src/v2/tokens_corpus.py` reads that layout:
+
+- **Packing, not padding.** A sample is a contiguous `seq`-token window, so
+  every position carries a real token. At 2048 that is roughly a third more
+  useful tokens per step than one-document-per-row with padding.
+- **Block isolation.** `block_ids` are 1-based per document *inside* the window.
+  Block 0 is never used in pretraining, so no document shares a "header" and no
+  document attends to another; packing does not leak across documents.
+- **Deterministic split.** `split_of(window_id)` is a pure hash of the window id,
+  so the ~1.5% dev slice survives restarts and rebuilds unchanged.
+- **Length schedule.** `--seq-plan "512:0.35,1024:0.25,2048:0.40"` draws the
+  window length per micro-batch, and the last `--long-context-frac` of the run is
+  pinned to the longest length so the 2048 bucket is trained, not just visited.
+- **Token budget instead of step count.** `--tokens-target` derives the steps
+  from tokens/step, which is how a 1B-token run is actually specified.
+- **Exact resume.** The checkpoint stores the sampler generator, the global
+  torch/CUDA/MPS RNG states and the *next unconsumed* micro-batch cursor.
+  Verified: a run interrupted after step 3 and resumed reproduces steps 4-6 with
+  a maximum loss difference of `0.0`.
+
+### Corpus v3 composition (1,000,000,785 tokens, 872,650 documents, 21 shards)
+
+| Source | Tokens | Share | License |
+|---|---:|---:|---|
+| FineWeb-Edu `sample-100BT` | 284.5M | 28.5% | ODC-BY-1.0 |
+| peS2o (documents ≥2048 tokens) | 150.0M | 15.0% | ODC-BY (inherited) |
+| OpenWebText | 120.0M | 12.0% | CC0-1.0 |
+| Wikipedia `20231101.en` | 110.0M | 11.0% | CC-BY-SA-4.0 |
+| PG19 books | 100.1M | 10.0% | Apache-2.0 |
+| Dolma arXiv | 60.0M | 6.0% | ODC-BY |
+| Project Gutenberg | 60.1M | 6.0% | MIT |
+| OpenWebMath | 60.0M | 6.0% | ODC-BY |
+| S2ORC full | 40.0M | 4.0% | ODC-BY |
+| RAPPORT v3 domain text | 15.3M | 1.5% | project |
+
+Books 16.0%, academic 25.0%, web/reference 51.5%, domain 1.5%. A 2,520-document
+sample is **61.7% ≥1024 tokens** (p50/p90/p99 = 1,551/2,049/2,049), which is
+what makes the 2048 bucket meaningful.
+
+**Honest limitations of corpus v3** (also in the corpus card on Drive):
+
+1. **No MinHash/SimHash near-duplicate pass.** FineWeb and Wikipedia are
+   upstream-deduped; PG19, Gutenberg, OpenWebText and the academic mirrors are
+   not. Exact and 256-char-prefix dedup only. Train ~1 epoch, not 4.
+2. **No 13-gram benchmark decontamination.** Benchmark numbers from this run
+   cannot be called contamination-free.
+3. **Academic mirrors overlap** (peS2o ≈ S2ORC ≈ Dolma-arXiv are largely the same
+   papers), so the effective unique academic share is below 25%.
+4. **Domain share is 1.5%**, not the 20-25% a decision model wants; the v3 text
+   does not yield 200M unique tokens. Behaviour comes from SFT.
+
+---
+
 ## 7. Data contract and splits
 
 Canonical row:
@@ -215,6 +276,31 @@ tied MLM embedding registered twice; MLM logits computed over all tokens;
 checkpoint cadence keyed to micro-batches; resume restarted at lr=0; a missing
 `--init` silently trained from scratch; `best.pt` fallback shipped an
 unselected model. None of these remain.
+
+### Per-family context budgets and bucketing
+
+`src/v2/data.py` declares one budget per family:
+
+| Family | Budget | Why |
+|---|---:|---|
+| probability | 384 | a yes/no question plus a short passage |
+| abstention | 640 | question, evidence, and the "insufficient evidence" option |
+| choice | 1024 | four answer options |
+| preference | 1024 | two long replies |
+| risk | 1024 | eight category options |
+| scoring | 2048 | long documents scored against each other |
+
+`collate(..., max_len=None)` resolves the family's budget, so the probability
+family no longer pays for a 2048-token allocation and scoring is no longer
+truncated to 768. `FamilyBatcher` also buckets rows by a character-count proxy
+before batching: at 2048 a batch that mixes a 200-token row with a 2,000-token
+row pays the padding cost on every row. Bucketing changes batch composition, not
+how often a row is seen.
+
+AMP: `--dtype auto` picks **bf16** on Ampere/Ada, which removes `GradScaler`
+from the 4090 recipe; fp16 still falls back to a scaler. AdamW uses the fused
+CUDA kernel when available. `--compile` enables `torch.compile` with dynamic
+shapes, because the length schedule changes `seq` between micro-batches.
 
 ---
 

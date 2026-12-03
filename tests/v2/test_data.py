@@ -4,10 +4,13 @@ import pytest
 
 from src.v2.config import RISK_CATEGORIES
 from src.v2.data import (
+    DEFAULT_MAX_LEN,
+    FAMILY_MAX_LEN,
     CorpusRowError,
     FamilyBatcher,
     collate,
     encode_row,
+    family_max_len,
     validate_corpus_row,
 )
 from tests.v2.conftest import choice_row, risk_row, scoring_row
@@ -111,3 +114,39 @@ def test_injected_markers_do_not_create_decision_slots(tokenizer):
     assert sum(1 for token in encoded.input_ids if token == tokenizer.dec_id) == len(
         encoded.dec_positions
     )
+
+
+def test_family_budgets_match_the_context_plan():
+    assert FAMILY_MAX_LEN["probability"] < FAMILY_MAX_LEN["abstention"]
+    assert FAMILY_MAX_LEN["abstention"] < FAMILY_MAX_LEN["scoring"]
+    assert FAMILY_MAX_LEN["scoring"] == DEFAULT_MAX_LEN
+    assert family_max_len("scoring") == FAMILY_MAX_LEN["scoring"]
+    assert family_max_len("scoring", 512) == 512
+
+
+def test_collate_uses_the_family_budget_by_default(tokenizer):
+    long_state = " ".join(f"detail{i}" for i in range(1200))
+    row = scoring_row()
+    row["state"] = long_state
+    batch = collate([row], tokenizer)
+    width = batch["input_ids"].shape[1]
+    # The scoring budget is 2048, so a long document is kept well past the
+    # probability budget of 384. Explicit 2048 must produce the same width.
+    assert FAMILY_MAX_LEN["probability"] < width <= FAMILY_MAX_LEN["scoring"]
+    assert width == collate([row], tokenizer, max_len=2048)["input_ids"].shape[1]
+
+
+def test_family_batcher_reports_the_family_budget_and_buckets_lengths():
+    rows = {
+        "choice": [
+            dict(choice_row(), state=" ".join(f"w{index}" for _ in range(4 + 6 * index)))
+            for index in range(32)
+        ]
+    }
+    batcher = FamilyBatcher(rows, batch_size=4, seed=5, bucket_factor=2)
+    lengths = sorted(len(row["state"].split()) for row in rows["choice"])
+    bucket_span = lengths[7] - lengths[0]
+    for item in batcher.epoch():
+        assert item["max_len"] == FAMILY_MAX_LEN["choice"]
+        batch_lengths = [len(row["state"].split()) for row in item["rows"]]
+        assert max(batch_lengths) - min(batch_lengths) <= bucket_span

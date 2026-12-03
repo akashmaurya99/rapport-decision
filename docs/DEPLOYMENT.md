@@ -50,7 +50,24 @@ print(result.as_dict())
 | `abstained` | the calibrated abstention threshold asked for a human |
 | `reliability` | `supported`, `experimental`, or `abstain` |
 | `warnings` | why a head is not production-ready |
-| `truncated` | input exceeded the context budget |
+| `truncated` | input exceeded the family's context budget |
+
+### Context budgets
+
+Inference uses the same per-family budgets as training, so a request is encoded
+exactly the way the model saw that family:
+
+| Family | Budget |
+|---|---:|
+| probability | 384 |
+| abstention | 640 |
+| choice / preference / risk | 1024 |
+| scoring | 2048 |
+
+`scoring` is the expensive one: a 2,048-token request is ~5x the compute of a
+probability call. Batch scoring requests, or reduce the budget deliberately (and
+re-evaluate), rather than expecting probability-level latency from it.
+
 
 ## CLI
 

@@ -29,6 +29,31 @@ from .tokenizer import V2Tokenizer
 
 LISTWISE_FAMILIES = frozenset({"choice", "preference", "probability", "abstention"})
 
+# Per-family context budgets. Padding every family to the longest one wastes
+# roughly half the compute on the short families, so each family gets the budget
+# its inputs actually need: a yes/no probability question does not need 2048
+# tokens, and a scored long document does.
+FAMILY_MAX_LEN: dict[str, int] = {
+    "probability": 384,
+    "abstention": 640,
+    "choice": 1024,
+    "preference": 1024,
+    "risk": 1024,
+    "scoring": 2048,
+}
+DEFAULT_MAX_LEN = max(FAMILY_MAX_LEN.values())
+
+
+def family_max_len(family: str, override: int | None = None) -> int:
+    """Context budget for ``family``; ``override`` wins when it is positive."""
+    if override:
+        return int(override)
+    try:
+        return FAMILY_MAX_LEN[family]
+    except KeyError:  # pragma: no cover - families are validated upstream
+        raise CorpusRowError(f"unknown family {family!r}") from None
+
+
 
 class CorpusRowError(ValueError):
     """Raised when a corpus row violates the v2 label contract."""
@@ -353,9 +378,14 @@ def collate_encoded(encoded: Sequence[EncodedRow]) -> dict[str, Any]:
 def collate(
     rows: Sequence[Mapping[str, Any]],
     tokenizer: V2Tokenizer,
-    max_len: int = 768,
+    max_len: int | None = None,
 ) -> dict[str, Any]:
-    """Collate one same-family training batch into padded tensors."""
+    """Collate one same-family training batch into padded tensors.
+
+    ``max_len=None`` uses the family's own context budget (see
+    :data:`FAMILY_MAX_LEN`), so a scoring batch is not padded to the longest
+    family and a probability batch is not padded to a scoring budget.
+    """
     import torch
 
     if not rows:
@@ -364,7 +394,8 @@ def collate(
     if len(families) != 1:
         raise ValueError(f"collate expects one family per batch, got {sorted(families)}")
     family = families.pop()
-    batch = _pad([encode_row(row, tokenizer, max_len) for row in rows], family)
+    budget = family_max_len(family, max_len)
+    batch = _pad([encode_row(row, tokenizer, budget) for row in rows], family)
 
     labels: dict[str, Any] = {}
     if family in LISTWISE_FAMILIES:
@@ -401,11 +432,26 @@ def collate(
 # ---------------------------------------------------------------------------
 
 
+def _row_length_proxy(row: Mapping[str, Any]) -> int:
+    """Cheap character-count proxy for encoded length (no tokenisation)."""
+    total = len(str(row.get("goal", ""))) + len(str(row.get("state", "")))
+    for option in row.get("options") or ():
+        if isinstance(option, Mapping):
+            option = option.get("text", "")
+        total += len(str(option))
+    return total
+
+
 class FamilyBatcher:
     """Deterministic per-family batch iterator (one family per batch).
 
     One epoch is one pass over each family, scaled by ``weights``. A zero
     weight means the family is not sampled at all.
+
+    Rows are grouped into length buckets before batching: at 2048 tokens a batch
+    mixing a 200-token row with a 2000-token row pays for the padding on every
+    row, and scoring batches are the expensive ones. Bucketing keeps batch
+    shapes tight without changing how often each row is seen.
     """
 
     def __init__(
@@ -415,6 +461,7 @@ class FamilyBatcher:
         *,
         seed: int = 13,
         weights: Mapping[str, float] | None = None,
+        bucket_factor: int = 8,
     ) -> None:
         self._rows = {k: list(v) for k, v in rows_by_family.items() if v}
         if not self._rows:
@@ -422,6 +469,7 @@ class FamilyBatcher:
         self.batch_size = int(batch_size)
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        self.bucket_size = max(self.batch_size, self.batch_size * max(1, int(bucket_factor)))
         self._rng = random.Random(seed)
         self._epoch = 0
         self._weights = {
@@ -430,28 +478,42 @@ class FamilyBatcher:
         }
         if not any(weight > 0 for weight in self._weights.values()):
             raise ValueError("family weights must not all be zero")
+        self._proxy = {
+            family: [_row_length_proxy(row) for row in rows]
+            for family, rows in self._rows.items()
+        }
         self._orders: dict[str, list[int]] = {}
         self._cursors: dict[str, int] = {}
         self._reshuffle()
 
-    def _reshuffle(self) -> None:
-        for family, rows in self._rows.items():
-            order = list(range(len(rows)))
-            self._rng.shuffle(order)
-            self._orders[family] = order
-        self._cursors = {family: 0 for family in self._rows}
+    def _reshuffle(self, family: str | None = None) -> None:
+        families = [family] if family else list(self._rows)
+        for name in families:
+            rows = self._rows[name]
+            order = sorted(range(len(rows)), key=self._proxy[name].__getitem__)
+            buckets = [
+                order[start : start + self.bucket_size]
+                for start in range(0, len(order), self.bucket_size)
+            ]
+            self._rng.shuffle(buckets)
+            queue: list[int] = []
+            for bucket in buckets:
+                self._rng.shuffle(bucket)
+                queue.extend(bucket)
+            self._orders[name] = queue
+            self._cursors[name] = 0
 
     def _draw(self, family: str, count: int) -> list[Mapping[str, Any]]:
         rows = self._rows[family]
+        queue = self._orders[family]
         out: list[Mapping[str, Any]] = []
         while len(out) < count:
             cursor = self._cursors[family]
-            if cursor >= len(rows):
-                order = list(range(len(rows)))
-                self._rng.shuffle(order)
-                self._orders[family] = order
-                self._cursors[family] = cursor = 0
-            out.append(rows[self._orders[family][cursor]])
+            if cursor >= len(queue):
+                self._reshuffle(family)
+                queue = self._orders[family]
+                cursor = 0
+            out.append(rows[queue[cursor]])
             self._cursors[family] = cursor + 1
         return out
 
@@ -475,5 +537,9 @@ class FamilyBatcher:
 
     def epoch(self) -> Iterable[dict[str, Any]]:
         for family in self._plan():
-            yield {"family": family, "rows": self._draw(family, self.batch_size)}
+            yield {
+                "family": family,
+                "rows": self._draw(family, self.batch_size),
+                "max_len": family_max_len(family),
+            }
         self._epoch += 1

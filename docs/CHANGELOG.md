@@ -1,6 +1,38 @@
 # Changelog
 
-## v2.1.0 — current
+## Unreleased — corpus v3 (1B) and the 4090 recipe
+
+**Data**
+- Corpus v3 built on Colab CPU: **1,000,000,785 tokens**, 872,650 documents,
+  21 immutable `uint16` shards. Mix: FineWeb 28.5%, peS2o 15.0%, OpenWebText
+  12.0%, Wikipedia 11.0%, PG19 10.0%, arXiv 6.0%, Gutenberg 6.0%, OpenWebMath
+  6.0%, S2ORC 4.0%, domain 1.5%. Books 16%, academic 25%, 61.7% of sampled
+  documents ≥1024 tokens.
+- 1200-word chunking for books/papers (so one book is not one sample), Gutenberg
+  header/footer stripping, and global 256-char-prefix dedup on top of exact dedup.
+- All 21 shards verified: max token id 16383, `offset[-1] == len(array)`,
+  per-shard doc/token counts match the manifest, `SHA256SUMS` written.
+- Not yet done (documented, not hidden): MinHash/SimHash near-dup and 13-gram
+  benchmark decontamination.
+
+**Training**
+- `src/v2/tokens_corpus.py`: memmapped shard reader with packed `seq`-token
+  windows, 1-based per-document `block_ids` (no cross-document attention), and a
+  deterministic hash-based train/dev split.
+- `pretrain_mlm.py`: `--tokens-dir`, `--tokens-target`, `--seq-plan`,
+  `--long-context-frac`, `--dtype auto|bf16|fp16|fp32`, fused AdamW, optional
+  `torch.compile`.
+- Exact resume: the checkpoint now stores the torch/CUDA/MPS RNG states and the
+  *next* unconsumed micro-batch. Verified: resume after step 3 reproduces steps
+  4-6 with a 0.0 loss difference.
+- `src/v2/data.py`: per-family context budgets (probability 384, abstention 640,
+  choice/preference/risk 1024, scoring 2048), applied in training, evaluation and
+  inference; `FamilyBatcher` buckets rows by length so 2048 batches stop paying
+  for the longest row in the batch.
+- `train_sft.py`: per-family budgets from the batcher, bf16 support, fused AdamW.
+- `configs/v3/train_1b.yaml`: full 1B recipe plus the 30-minute smoke-test gate.
+
+## v2.1.0
 
 **Model / training**
 - Fine-tune on the full 144,397-row train split, 1 epoch, context 576.

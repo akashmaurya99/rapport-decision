@@ -144,6 +144,50 @@ def save_json(path: str, payload: dict[str, Any]) -> None:
         json.dump(payload, handle, indent=2)
 
 
+def resolve_amp(requested: str, device: torch.device) -> tuple[torch.dtype, bool]:
+    """Return ``(autocast_dtype, use_autocast)`` for a training run.
+
+    ``auto`` picks bf16 on Ampere/Ada (RTX 30/40, A100) and fp16 elsewhere on
+    CUDA. bf16 needs no loss scaling, which removes GradScaler from the 4090
+    recipe entirely.
+    """
+    if requested == "fp32" or device.type != "cuda":
+        return torch.float32, False
+    if requested == "auto":
+        requested = "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+    if requested == "bfloat16":
+        return torch.bfloat16, True
+    if requested == "float16":
+        return torch.float16, True
+    raise SystemExit(f"unknown --dtype {requested!r}")
+
+
+def make_adamw(
+    parameter_groups,
+    *,
+    lr: float,
+    betas=(0.9, 0.95),
+    weight_decay: float,
+    device: torch.device,
+    disabled: bool = False,
+):
+    """AdamW with the fused CUDA kernel when available, plain otherwise."""
+    fused = device.type == "cuda" and not disabled
+    try:
+        return torch.optim.AdamW(
+            parameter_groups,
+            lr=lr,
+            betas=betas,
+            weight_decay=weight_decay,
+            fused=fused,
+        )
+    except (RuntimeError, TypeError) as error:
+        print(f"[optim] fused AdamW unavailable ({error}); using the default kernel")
+        return torch.optim.AdamW(
+            parameter_groups, lr=lr, betas=betas, weight_decay=weight_decay
+        )
+
+
 def choose_device(explicit: str | None = None) -> torch.device:
     if explicit:
         return torch.device(explicit)

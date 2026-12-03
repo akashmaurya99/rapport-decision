@@ -27,7 +27,12 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from src.v2.config import V2Config  # noqa: E402
-from src.v2.data import FamilyBatcher, collate  # noqa: E402
+from src.v2.data import (  # noqa: E402
+    DEFAULT_MAX_LEN,
+    FAMILY_MAX_LEN,
+    FamilyBatcher,
+    collate,
+)
 from src.v2.losses import total_loss  # noqa: E402
 from src.v2.model import RapportV2  # noqa: E402
 from src.v2.tokenizer import V2Tokenizer  # noqa: E402
@@ -40,9 +45,12 @@ def cosine_lr(step: int, total: int, base: float, warmup: int) -> float:
     return 0.5 * base * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
 
-def autocast(device: torch.device):
+def autocast(device: torch.device, dtype: torch.dtype | None = None):
+    """Autocast context; ``dtype`` comes from the resolved AMP setting."""
     return torch.autocast(
-        device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"
+        device_type=device.type,
+        dtype=dtype or torch.float16,
+        enabled=device.type == "cuda",
     )
 
 
@@ -73,15 +81,17 @@ def infer_family(
     model: RapportV2,
     rows: list[dict[str, Any]],
     tokenizer: V2Tokenizer,
-    max_len: int,
+    max_len: int | None,
     device: torch.device,
     batch_size: int = 64,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, torch.Tensor]:
+    """Run one family. ``max_len=None`` uses the family's own context budget."""
     model.eval()
     collected: dict[str, list[torch.Tensor]] = {}
     for start in range(0, len(rows), batch_size):
         batch = _to_device(collate(rows[start : start + batch_size], tokenizer, max_len), device)
-        with autocast(device):
+        with autocast(device, amp_dtype):
             output = model(
                 batch["input_ids"],
                 batch["attention_mask"],
@@ -109,8 +119,9 @@ def evaluate(
     model: RapportV2,
     rows_by_family: dict[str, list[dict[str, Any]]],
     tokenizer: V2Tokenizer,
-    max_len: int,
+    max_len: int | None,
     device: torch.device,
+    amp_dtype: torch.dtype | None = None,
 ) -> tuple[dict[str, dict[str, float]], float]:
     from scripts.v2.common import family_metrics, macro_score
 
@@ -118,7 +129,7 @@ def evaluate(
     for family, rows in rows_by_family.items():
         if not rows:
             continue
-        tensors = infer_family(model, rows, tokenizer, max_len, device)
+        tensors = infer_family(model, rows, tokenizer, max_len, device, amp_dtype=amp_dtype)
         if family in {"choice", "preference", "probability", "abstention"}:
             labels = {"gold": tensors["label_gold"].long()}
         elif family == "scoring":
@@ -157,6 +168,8 @@ def main() -> None:
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--device", default="")
+    parser.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "fp32"])
+    parser.add_argument("--no-fused", action="store_true", help="disable fused AdamW")
     parser.add_argument("--resume", default="auto")
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument(
@@ -169,7 +182,9 @@ def main() -> None:
     from scripts.v2.common import (
         choose_device,
         group_by_family,
+        make_adamw,
         read_rows,
+        resolve_amp,
         risk_pos_weight,
         save_json,
     )
@@ -190,9 +205,14 @@ def main() -> None:
         f"families={sorted(train_by_family)}"
     )
 
-    config = V2Config(vocab_size=tokenizer.vocab_size)
-    if args.max_len:
-        config = V2Config(vocab_size=tokenizer.vocab_size, max_len=args.max_len)
+    config = V2Config(
+        vocab_size=tokenizer.vocab_size, max_len=args.max_len or DEFAULT_MAX_LEN
+    )
+    amp_dtype, use_amp = resolve_amp(args.dtype, device)
+    print(
+        f"[sft] max_len per family={FAMILY_MAX_LEN} "
+        f"amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}"
+    )
     model = RapportV2(config).to(device)
 
     if args.init:
@@ -224,15 +244,22 @@ def main() -> None:
     head_params, trunk_params = [], []
     for name, parameter in model.named_parameters():
         (head_params if name.startswith(head_prefixes) else trunk_params).append(parameter)
-    optimizer = torch.optim.AdamW(
+    optimizer = make_adamw(
         [
             {"params": trunk_params, "lr": args.lr},
             {"params": head_params, "lr": args.head_lr},
         ],
-        betas=(0.9, 0.95),
+        lr=args.lr,
         weight_decay=args.weight_decay,
+        device=device,
+        disabled=args.no_fused,
     )
-    scaler = torch.amp.GradScaler("cuda") if device.type == "cuda" else None
+    # bf16 needs no loss scaling; fp16 does.
+    scaler = (
+        torch.amp.GradScaler("cuda")
+        if device.type == "cuda" and use_amp and amp_dtype == torch.float16
+        else None
+    )
     pos_weight = risk_pos_weight(train_by_family.get("risk", [])).to(device)
 
     weights = None
@@ -313,14 +340,14 @@ def main() -> None:
             stop = True
             break
         family = item["family"]
-        batch = _to_device(collate(item["rows"], tokenizer, config.max_len), device)
+        batch = _to_device(collate(item["rows"], tokenizer, item["max_len"]), device)
         if micro_total % args.accum == 0:
             optimizer.zero_grad(set_to_none=True)
         lr_scale = cosine_lr(global_step, total_steps, 1.0, args.warmup)
         for index, group in enumerate(optimizer.param_groups):
             base = args.lr if index == 0 else args.head_lr
             group["lr"] = base * lr_scale
-        with autocast(device):
+        with autocast(device, amp_dtype):
             output = model(
                 batch["input_ids"],
                 batch["attention_mask"],
@@ -370,7 +397,7 @@ def main() -> None:
                 save(last_path)
             if global_step % args.eval_every == 0:
                 metrics, score = evaluate(
-                    model, dev_by_family, tokenizer, config.max_len, device
+                    model, dev_by_family, tokenizer, None, device, amp_dtype=amp_dtype
                 )
                 print(f"[sft] dev @ {global_step}: score={score:.4f} {metrics}", flush=True)
                 save(last_path)

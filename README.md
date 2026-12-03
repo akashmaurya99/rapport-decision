@@ -126,8 +126,57 @@ python -m pytest tests/v2 -q
 ```
 
 `make help` lists the same stages. Checkpoints are atomic and resumable
-(`--resume` restores model, optimizer, scaler and RNG). Dev selection,
-calibration and test are separate splits.
+(`--resume` restores model, optimizer, scaler, sampler and torch/CUDA/MPS RNG
+state; a resumed run reproduces the remaining losses exactly).
+
+### Pretraining at scale (corpus v3, 1B tokens)
+
+The 1B corpus is 21 immutable `uint16` shards of a **flat token stream**
+(`[SEP]`-separated documents), built on Colab CPU and stored on Google Drive:
+
+| | |
+|---|---|
+| Tokens | 1,000,000,785 |
+| Documents | 872,650 |
+| Shards | 21 × 50M tokens (last two partial) |
+| Size | ~2.0 GB |
+| Long-form | 61.7% of sampled docs ≥1024 tokens |
+| Mix | web 51.5% · academic 25.0% · books 16.0% · domain 1.5% |
+
+```bash
+# 0. One-time: build it on CPU (no GPU time)
+python -m scripts.v2.build_pretrain_corpus --out data/rapport_corpus_1b \
+  --tokenizer artifacts/v2/tokenizer --target-tokens 1000000000 \
+  --shard-tokens 50000000 --domain-quota 20000000 --fineweb-quota 285000000 \
+  --wikipedia-quota 110000000 --openwebtext-quota 120000000 \
+  --pg19-quota 100000000 --pes2o-quota 150000000 --arxiv-quota 60000000 \
+  --gutenberg-quota 60000000 --openwebmath-quota 60000000 --s2orc-quota 40000000
+
+# 1. Pretrain from random init: packed windows, mixed 512/1024/2048 context
+python -m scripts.v2.pretrain_mlm \
+  --tokens-dir data/rapport_corpus_1b --tokenizer data/rapport_corpus_1b/input/tokenizer \
+  --out runs/v3/pretrain.pt --tokens-target 1000000000 \
+  --batch 24 --accum 3 --seq-plan "512:0.35,1024:0.25,2048:0.40" \
+  --long-context-frac 0.25 --lr 6e-4 --warmup 1000 \
+  --dtype bfloat16 --compile --eval-every 500 --save-every 250
+
+# 2. SFT: per-family budgets resolved automatically (probability 384 ... scoring 2048)
+python -m scripts.v2.train_sft --data-dir data/v3 \
+  --tokenizer data/rapport_corpus_1b/input/tokenizer \
+  --init runs/v3/pretrain-best.pt --out runs/v3/sft \
+  --epochs 3 --batch 16 --accum 4 --dtype bfloat16 \
+  --family-weights "choice=2.0,scoring=1.5,risk=1.5"
+```
+
+`--tokens-dir` reads `manifest.json` + `shards/` via `src/v2/tokens_corpus.py`
+(memmap, `uint16`), packs `seq`-token windows with no padding and isolates the
+documents inside a window with `block_ids`. `--seq-plan` and `--long-context-frac`
+train the long-context bucket instead of merely visiting it. See
+`configs/v3/train_1b.yaml` for the full recipe and the 30-minute 4090 gate.
+
+**Honest corpus limits:** exact + 256-char-prefix dedup only (no MinHash), no
+13-gram benchmark decontamination, and the academic mirrors overlap. Train one
+epoch, and do not call benchmark numbers contamination-free.
 
 ---
 
