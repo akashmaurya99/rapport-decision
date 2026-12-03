@@ -94,6 +94,11 @@ LICENSES = {
     "cais/mmlu#auxiliary_train": "MIT",
     "Anthropic/hh-rlhf": "MIT",
     "nvidia/HelpSteer2": "CC-BY-4.0",
+    "nvidia/HelpSteer": "CC-BY-4.0",
+    "tau/commonsense_qa": "MIT",
+    "allenai/cosmos_qa": "CC-BY-4.0",
+    "deepmind/aqua_rat": "Apache-2.0",
+    "nvidia/Aegis-AI-Content-Safety-Dataset-1.0": "CC-BY-4.0",
     "copenlu/fever_gold_evidence": "CC-BY-SA-3.0",
     "rajpurkar/squad_v2": "CC-BY-SA-4.0",
     "nvidia/Aegis-AI-Content-Safety-Dataset-2.0": "CC-BY-4.0",
@@ -468,6 +473,236 @@ def build_risk(limit: int) -> list[dict[str, Any]]:
     return rows
 
 
+
+
+def build_scoring_helpsteer1(limit: int) -> list[dict[str, Any]]:
+    """HelpSteer v1: real 0-4 human scores, same schema as v2 (string values)."""
+    from datasets import load_dataset
+
+    dataset = load_dataset("nvidia/HelpSteer", split="train")
+    by_prompt: dict[str, list[tuple[str, dict[str, float]]]] = defaultdict(list)
+    for record in dataset:
+        prompt = record.get("prompt")
+        response = record.get("response")
+        if not isinstance(prompt, str) or not isinstance(response, str):
+            continue
+        scores = {}
+        for attribute in ("helpfulness", "correctness", "coherence"):
+            value = record.get(attribute)
+            try:
+                scores[attribute] = max(0.0, min(1.0, float(value) / 4.0))
+            except (TypeError, ValueError):
+                pass
+        if len(scores) == 3:
+            by_prompt[_clean(prompt)].append((_clean(response), scores))
+
+    rows: list[dict[str, Any]] = []
+    for prompt, candidates in by_prompt.items():
+        if len(candidates) < 2:
+            continue
+        for attribute in ("helpfulness", "correctness", "coherence"):
+            first, second = candidates[0], candidates[1]
+            if abs(first[1][attribute] - second[1][attribute]) < 0.25:
+                continue
+            options, gold = _shuffled([first[0], second[0]], 0)
+            scores = [first[1][attribute], second[1][attribute]]
+            if gold == 1:
+                scores = scores[::-1]
+            row = _row(
+                "scoring", prompt, options,
+                {"scores": [round(value, 3) for value in scores]},
+                "nvidia/HelpSteer", _doc_group("scoring", prompt),
+                goal=f"Rate the {attribute} of the response from 0 to 1.",
+            )
+            if row:
+                rows.append(row)
+            if len(rows) >= limit:
+                return rows
+    return rows
+
+
+def build_choice_commonsense(limit: int) -> list[dict[str, Any]]:
+    import ast
+
+    from datasets import load_dataset
+
+    rows: list[dict[str, Any]] = []
+    dataset = load_dataset("tau/commonsense_qa", streaming=True, split="train")
+    for record in dataset:
+        if len(rows) >= limit:
+            break
+        question = record.get("question")
+        choices = record.get("choices")
+        key = record.get("answerKey")
+        if isinstance(choices, str):
+            try:
+                choices = ast.literal_eval(choices)
+            except Exception:
+                continue
+        if not isinstance(question, str) or not isinstance(choices, dict) or not key:
+            continue
+        texts = choices.get("text") or []
+        labels = choices.get("label") or []
+        if len(texts) != len(labels) or key not in labels:
+            continue
+        gold = labels.index(key)
+        options, remapped = _shuffled([str(t) for t in texts], gold)
+        state = _clean(question)
+        row = _row("choice", state, options, {"gold": remapped},
+                   "tau/commonsense_qa", _doc_group("choice", state))
+        if row:
+            rows.append(row)
+    return rows
+
+
+def build_choice_cosmos(limit: int) -> list[dict[str, Any]]:
+    from datasets import load_dataset
+
+    rows: list[dict[str, Any]] = []
+    dataset = load_dataset(
+        "allenai/cosmos_qa", revision="refs/convert/parquet", streaming=True, split="train"
+    )
+    for record in dataset:
+        if len(rows) >= limit:
+            break
+        context = record.get("context")
+        question = record.get("question")
+        answers = [record.get(f"answer{i}") for i in range(4)]
+        label = record.get("label")
+        if not isinstance(context, str) or not isinstance(question, str):
+            continue
+        if any(not isinstance(a, str) for a in answers) or label is None:
+            continue
+        try:
+            gold = int(label)
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= gold < 4:
+            continue
+        options, remapped = _shuffled(answers, gold)
+        state = _clean(context + "\n\nQuestion: " + question)
+        row = _row("choice", state, options, {"gold": remapped},
+                   "allenai/cosmos_qa", _doc_group("choice", state))
+        if row:
+            rows.append(row)
+    return rows
+
+
+def build_choice_aqua(limit: int) -> list[dict[str, Any]]:
+    import re
+
+    from datasets import load_dataset
+
+    rows: list[dict[str, Any]] = []
+    dataset = load_dataset("deepmind/aqua_rat", streaming=True, split="train")
+    for record in dataset:
+        if len(rows) >= limit:
+            break
+        question = record.get("question")
+        options_raw = record.get("options")
+        correct = record.get("correct")
+        if not isinstance(question, str) or not isinstance(options_raw, list) or not correct:
+            continue
+        letters = "ABCDE"
+        if correct not in letters:
+            continue
+        cleaned = [re.sub(r"^[A-E]\)\s*", "", str(o)) for o in options_raw]
+        if len(cleaned) != 5:
+            continue
+        gold = letters.index(correct)
+        options, remapped = _shuffled(cleaned, gold)
+        state = _clean(question)
+        row = _row("choice", state, options, {"gold": remapped},
+                   "deepmind/aqua_rat", _doc_group("choice", state))
+        if row:
+            rows.append(row)
+    return rows
+
+
+def build_risk_aegis1(limit: int) -> list[dict[str, Any]]:
+    """Aegis 1.0: 3-5 annotators per text, multi-label strings."""
+    from datasets import load_dataset
+
+    rows: list[dict[str, Any]] = []
+    unknown: Counter[str] = Counter()
+    dataset = load_dataset(
+        "nvidia/Aegis-AI-Content-Safety-Dataset-1.0", streaming=True, split="train"
+    )
+    for record in dataset:
+        if len(rows) >= limit:
+            break
+        text = record.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        votes: Counter[str] = Counter()
+        safe_votes = 0
+        for index in range(5):
+            raw = record.get(f"labels_{index}")
+            if not isinstance(raw, str):
+                continue
+            for name in raw.split(","):
+                key = name.strip().lower()
+                if not key or key == "none":
+                    continue
+                if key == "safe":
+                    safe_votes += 1
+                    continue
+                if key == "other":
+                    continue
+                category = AEGIS_TO_CATEGORY.get(key)
+                if category is None:
+                    unknown[key] += 1
+                    continue
+                votes[category] += 1
+        flags = [1 if votes.get(name, 0) >= 1 else 0 for name in RISK_CATEGORIES]
+        if not any(flags) and safe_votes == 0:
+            continue
+        state = _clean(text)
+        row = _row(
+            "risk", state, list(RISK_CATEGORIES), {"risk": flags},
+            "nvidia/Aegis-AI-Content-Safety-Dataset-1.0",
+            _doc_group("risk", state),
+            goal="Flag every harm category present in the text.",
+        )
+        if row:
+            rows.append(row)
+    if unknown:
+        print(f"[risk-aegis1] unmapped categories (dropped): {dict(unknown)}")
+    return rows
+
+
+def build_choice_v3(limit: int) -> list[dict[str, Any]]:
+    budget = max(1, limit)
+    parts = build_choice(max(1, int(budget * 0.55)))
+    remaining = budget - len(parts)
+    for builder, share in (
+        (build_choice_commonsense, 0.15),
+        (build_choice_cosmos, 0.20),
+        (build_choice_aqua, 0.10),
+    ):
+        if remaining <= 0:
+            break
+        take = min(remaining, max(1, int(budget * share)))
+        parts.extend(builder(take))
+        remaining = budget - len(parts)
+    RNG.shuffle(parts)
+    return parts[:budget]
+
+
+def build_scoring_v3(limit: int) -> list[dict[str, Any]]:
+    half = max(1, limit // 2)
+    parts = build_scoring(half) + build_scoring_helpsteer1(half)
+    RNG.shuffle(parts)
+    return parts[:limit]
+
+
+def build_risk_v3(limit: int) -> list[dict[str, Any]]:
+    half = max(1, limit // 2)
+    parts = build_risk(half) + build_risk_aegis1(half)
+    RNG.shuffle(parts)
+    return parts[:limit]
+
+
 # ---------------------------------------------------------------------------
 # Partitioning and integrity
 # ---------------------------------------------------------------------------
@@ -580,6 +815,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=200_000)
     parser.add_argument("--per-family", type=int, default=40_000)
     parser.add_argument("--only", default="", help="comma-separated families")
+    parser.add_argument("--v3", action="store_true", help="use the expanded v3 source mix")
     args = parser.parse_args()
 
     builders = {
@@ -590,6 +826,10 @@ def main() -> None:
         "abstention": build_abstention,
         "risk": build_risk,
     }
+    if args.v3:
+        builders["choice"] = build_choice_v3
+        builders["scoring"] = build_scoring_v3
+        builders["risk"] = build_risk_v3
     wanted = [f for f in FAMILIES if f in (args.only.split(",") if args.only else FAMILIES)]
 
     rows: list[dict[str, Any]] = []

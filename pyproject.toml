@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "mypy"]
+ui = ["gradio>=5"]
 
 # Production code lives under `src/v2`. `rapport` is the importable
 # distribution package and carries the version only.

@@ -11,7 +11,7 @@ MAX_LEN ?= 576
 WEIGHTS ?= choice=2.0,scoring=1.5,risk=1.5
 SFT_OUT ?= $(RUNS)/sft_v21
 
-.PHONY: help install test corpus tokenizer pretrain train eval export predict verify all clean
+.PHONY: help install test corpus tokenizer pretrain train eval export predict verify ui all clean
 
 help:
 	@echo "RAPPORT v2 targets:"
@@ -25,6 +25,7 @@ help:
 	@echo "  make export     deployable safetensors + tokenizer + calibration bundle"
 	@echo "  make predict    print the bundle reliability policy (CLI smoke)"
 	@echo "  make verify     verify bundle checksums + load + smoke prediction"
+	@echo "  make ui         launch the local Gradio tester (BUNDLE=... to override)"
 	@echo "  make all        corpus -> tokenizer -> pretrain -> train -> eval -> export -> verify"
 	@echo ""
 	@echo "Overrides: DATA=... TOKENIZER=... RUNS=... PER_FAMILY=... STEPS=... EPOCHS=... MAX_LEN=... WEIGHTS=..."
@@ -67,6 +68,10 @@ predict:
 
 verify:
 	$(PYTHON) -m scripts.v2.verify_bundle --bundle $(RUNS)/bundle_v21
+
+BUNDLE ?= $(RUNS)/bundle_v21
+ui:
+	RAPPORT_BUNDLE=$(BUNDLE) $(PYTHON) app.py
 
 all: corpus tokenizer pretrain train eval export verify
 

@@ -154,6 +154,18 @@ print(result.as_dict())
 
 ---
 
+## Local UI (test all six heads)
+
+```bash
+python -m pip install -e ".[ui]"
+RAPPORT_BUNDLE=/path/to/bundle .venv/bin/python app.py
+# open http://127.0.0.1:7860
+```
+
+The UI shows the per-option probabilities/scores/binary outputs, calibrated
+confidence, abstention, `reliability`, warnings, and the policy table. It loads
+the bundle's `SHA256SUMS` and refuses a tampered bundle.
+
 ## Reliability policy
 
 | Family | Status | Meaning |
