@@ -131,6 +131,16 @@ python -m scripts.v2.data_status --sft-dir data/v3
 
 ## 8. Known limits
 
+- **Real FEVER rows are claim-only.** The v2 corpus stored the claim but not the
+  FEVER evidence sentences, so for those rows "supported/contradicted by the
+  evidence" means the model's world knowledge. The generated probability rows do
+  include an explicit `Evidence:` line. Adding the real evidence text means
+  re-fetching FEVER and rebuilding all splits — a deliberate next step, not a
+  silent edit.
+- Some real claims are inherently ambiguous ("Cowboy was performed in 2004",
+  "One More Light features the vocals of a rapper" — album vs song). That is
+  source noise, not a generator defect.
+
 - Programmatic rows are **template-diverse, not open-domain**. They do not
   replace real teacher transcripts.
 - No MinHash near-duplicate pass on the SFT corpus (exact dedup only).

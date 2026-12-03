@@ -119,6 +119,10 @@ def check_sft(directory: str, failures: list[str]) -> None:
     if distill:
         print(f"  provenance: {distill.get('provenance')}")
         print(f"  verified: {distill.get('verification')}")
+        print(f"  share of family (merged): {distill.get('share_of_family_merged')}")
+        audit = (distill.get("shortcut_audit") or {}).get("rules") or {}
+        for name, payload in audit.items():
+            print(f"  shortcut {name}: {payload}")
     fixes = manifest.get("label_fixes") or {}
     if fixes:
         print(f"  label fixes: {fixes}")
