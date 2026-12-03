@@ -417,7 +417,7 @@ CAPITALS: tuple[tuple[str, str, str], ...] = (
 _CAPITAL_FACT = "{city} is the capital of {country}."
 _QUESTION = "Which country is {city} the capital of?"
 
-FILLERS: tuple[str, ...] = (
+CITY_FILLERS: tuple[str, ...] = (
     "{city} sits on {water} and has been continuously inhabited for centuries.",
     "The historic centre of {city} is a protected heritage district.",
     "{city} and its metropolitan area are home to several universities and museums.",
@@ -428,12 +428,19 @@ FILLERS: tuple[str, ...] = (
     "Rainfall in {city} is concentrated in two distinct seasons.",
     "Several national institutions moved their headquarters to {city} in the 1960s.",
     "{city} hosts an international film festival every autumn.",
-    "A ring road built in the 1970s still shapes commuting in {city}.",
-    "The central station of {city} was rebuilt after a fire in the nineteenth century.",
-    "Local archives in {city} record a long history of shipbuilding and trade.",
-    "A university hospital and three research institutes anchor the north side of {city}.",
-    "The old market square of {city} hosts a weekly farmers' market.",
-    "Regional rail electrification reached {city} in stages over two decades.",
+)
+
+PRONOUN_FILLERS: tuple[str, ...] = (
+    "It sits on {water} and has been continuously inhabited for centuries.",
+    "Its historic centre is a protected heritage district.",
+    "The metropolitan area is home to several universities and museums.",
+    "Municipal records describe rapid growth in the last century.",
+    "The local economy mixes public administration, services and logistics.",
+    "A tram network connects the older districts with the outer suburbs.",
+    "The port handles both freight and a growing volume of regional tourism.",
+    "Annual rainfall is concentrated in two distinct seasons.",
+    "Several national institutions moved their headquarters there in the 1960s.",
+    "The city hosts an international film festival every autumn.",
 )
 
 
@@ -463,21 +470,31 @@ def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
         def build(r: random.Random) -> dict[str, Any] | None:
             index = r.randrange(len(CAPITALS))
             city, country, water = CAPITALS[index]
-            sentences = [
-                filler.format(city=city, water=water) for filler in r.sample(FILLERS, 2)
-            ]
+            # Vary how often the context repeats the city name. A constant count
+            # (e.g. always twice) would itself be a cue, and the first version
+            # leaked badly: "count city mentions >= 3" predicted the label 20/20.
+            # Hold the number of questioned-city mentions AND the sentence count
+            # constant across cases: "count city mentions" was predicting the
+            # label 20/20 before this. Mentions = n_city, sentences = 3, always.
+            n_city = r.choice((1, 2))
+            city_sentences = r.sample(CITY_FILLERS, n_city)
+            pronoun_sentences = r.sample(PRONOUN_FILLERS, 3 - n_city)
+            sentences = [text.format(city=city, water=water) for text in city_sentences]
+            sentences += [text.format(water=water) for text in pronoun_sentences]
+            # Replace a sentence so the mention count stays exactly n_city:
+            # a sufficient row swaps one city-naming filler for the capital
+            # sentence; a wrong-entity row swaps a pronoun filler (the capital
+            # sentence names a different city, so it would otherwise subtract one).
             if case == "sufficient":
-                sentences.insert(
-                    r.randrange(len(sentences) + 1),
-                    _CAPITAL_FACT.format(city=city, country=country),
+                sentences[r.randrange(n_city)] = _CAPITAL_FACT.format(
+                    city=city, country=country
                 )
             elif case == "wrong_entity":
                 other = CAPITALS[(index + r.randrange(1, len(CAPITALS))) % len(CAPITALS)]
-                other_city, other_country = other[0], other[1]
-                sentences.insert(
-                    r.randrange(len(sentences) + 1),
-                    _CAPITAL_FACT.format(city=other_city, country=other_country),
+                sentences[n_city + r.randrange(3 - n_city)] = _CAPITAL_FACT.format(
+                    city=other[0], country=other[1]
                 )
+            r.shuffle(sentences)
             state = (
                 "Context: " + " ".join(sentences)
                 + "\n\nQuestion: " + _QUESTION.format(city=city)
@@ -493,8 +510,7 @@ def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
 
     # Build each case separately and interleave: drawing at random then
     # deduplicating drifts, because the cases have different state spaces.
-    # Sufficient gets two shares so the head sees ~50/50, close to SQuAD 2.0's
-    # answerable rate, instead of a 1/3 prior toward abstaining.
+    # Sufficient gets two shares so the head sees ~50/50, close to SQuAD 2.0.
     quarter = count // 4
     parts = [
         _fill(rng, quarter, builder("sufficient"), verify_abstention),
@@ -503,10 +519,10 @@ def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
         _fill(rng, count - 3 * quarter, builder("sufficient"), verify_abstention),
     ]
     out: list[Candidate] = []
-    for index in range(max(len(part) for part in parts)):
+    for position in range(max(len(part) for part in parts)):
         for part in parts:
-            if index < len(part):
-                out.append(part[index])
+            if position < len(part):
+                out.append(part[position])
     return out[:count]
 
 
@@ -579,10 +595,21 @@ def _distractors(
         candidate = answer + rng.choice([-7, -5, 5, 7, 11, 13])
         if candidate >= 0 and candidate not in picked:
             picked.append(candidate)
-    if near_miss:
-        candidate = answer + rng.choice([-1, 1])
-        if candidate >= 0 and candidate not in picked:
-            picked.append(candidate)
+    if near_miss and picked:
+        # Half the time the +-1 pair is gold+distractor, half the time it is two
+        # distractors. Always doing the former gives "gold is in the unique +-1
+        # pair" as a free cue; always doing the latter turns it into "the pair is
+        # wrong", which still eliminates two options.
+        if rng.random() < 0.5:
+            candidate = answer + rng.choice([-1, 1])
+            if candidate >= 0 and candidate not in picked:
+                picked.append(candidate)
+        else:
+            anchor = rng.choice(picked)
+            for candidate in (anchor + 1, anchor - 1):
+                if candidate >= 0 and candidate != answer and candidate not in picked:
+                    picked.append(candidate)
+                    break
     else:
         for candidate in (answer * 2, answer + 17, answer - 9):
             if candidate != answer and candidate >= 0 and candidate not in picked:
@@ -1079,6 +1106,52 @@ def shortcut_report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "accuracy": round(hits / len(abstention), 4),
             "note": "fails on contexts that name the capital of a different city",
         }
+
+    if abstention:
+        counts = []
+        for row in abstention:
+            match = re.search(r"Question: Which country is (.+?) the capital of\?$", row["state"])
+            city = match.group(1) if match else ""
+            context = row["state"].split("\n\nQuestion:")[0]
+            counts.append(context.count(city) if city else 0)
+        best, best_threshold = 0.0, None
+        for threshold in range(0, 6):
+            accuracy = sum(
+                1
+                for row, mentions in zip(abstention, counts)
+                if (mentions >= threshold)
+                == (row["options"][row["labels"]["gold"]] == ABSTENTION_OPTIONS[0])
+            ) / len(abstention)
+            if accuracy > best:
+                best, best_threshold = accuracy, threshold
+        report["rules"]["abstention_city_mention_count"] = {
+            "accuracy": round(best, 4),
+            "best_threshold": best_threshold,
+            "chance": 0.5,
+        }
+
+    choice = families.get("choice", [])
+    if choice:
+        hits = 0
+        considered = 0
+        for row in choice:
+            values = [int(option) for option in row["options"]]
+            pairs = [
+                (left, right)
+                for left in range(len(values))
+                for right in range(left + 1, len(values))
+                if abs(values[left] - values[right]) == 1
+            ]
+            if len(pairs) != 1:
+                continue
+            considered += 1
+            hits += row["labels"]["gold"] in pairs[0]
+        if considered:
+            report["rules"]["choice_unique_near_pair_contains_gold"] = {
+                "accuracy": round(hits / considered, 4),
+                "rows": considered,
+                "chance": 0.5,
+            }
 
     scoring = families.get("scoring", [])
     if scoring:

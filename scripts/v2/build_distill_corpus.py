@@ -384,6 +384,13 @@ def main() -> None:
                 family: round(count / max(1, len(rows)), 6)
                 for family, count in distill_counts.items()
             },
+            # The per-family shares are computed against that family's merged
+            # rows, so their base is the four covered families only: risk and
+            # preference never receive synthetic rows.
+            "share_of_family_merged_base": {
+                "covered_real_rows": sum(real_counts.get(family, 0) for family in distill_counts),
+                "total_real_rows": len(real["train"]),
+            },
             "provenance": dict(Counter(row["provenance"] for row in rows)),
             "shortcut_audit": report.shortcut_audit,
             "report": report.as_dict(),

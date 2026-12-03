@@ -306,6 +306,11 @@ def test_shortcut_rules_do_not_solve_the_generated_families():
     assert audit["abstention_any_capital_sentence"]["accuracy"] < 0.85
     # Substring counting must be useless once options contain negated mentions.
     assert audit["scoring_count_any_mention"]["mislabel_rate"] > 0.9
+    # "Count how often the context repeats the city name" used to predict the
+    # label perfectly. The mention count is now held constant across cases.
+    assert 0.4 <= audit["abstention_city_mention_count"]["accuracy"] <= 0.6
+    # The unique +-1 option pair must not always contain the gold.
+    assert 0.4 <= audit["choice_unique_near_pair_contains_gold"]["accuracy"] <= 0.6
 
 
 def test_binary_labels_are_balanced():

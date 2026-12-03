@@ -78,14 +78,21 @@ appear", and every scoring row by counting rubric phrases. The generators were
 rebuilt so that **surface form no longer predicts the label**, and each build
 now records the measurement:
 
-| Rule a model could learn instead of the task | Accuracy on this build |
+| Rule a model could learn instead of the task | Measured on this build |
 |---|---|
-| probability: "no × in the evidence => supported" | **0.503** (chance 0.5) |
-| abstention: "any capital sentence => answerable" | **0.747** (fails on wrong-entity rows) |
+| probability: "no × in the evidence => supported" | **0.510** (chance 0.5) |
+| abstention: "any capital sentence => answerable" | **0.749** (fails on wrong-entity rows) |
+| abstention: "count the questioned city's mentions => answerable" | **0.508** (was 1.000; the mention count is now held constant) |
+| choice: "the gold is in the unique ±1 option pair" | **0.500** (the pair is gold+distractor or two distractors) |
 | scoring: "count every rubric phrase mentioned" | **1.000 mislabel rate** (negations break it) |
 
 These are stored in `distill.shortcut_audit` in the manifest and asserted in
 `tests/v2/test_distill.py`, so a regression in template design fails CI.
+
+A 20-row audit sample cannot validate corpus-level diversity or a corpus-level
+rule: it is too small, and one reviewed sample contained none of the `is prime`
+claims that are 17% of the corpus. The recorded audit is computed over every
+row; use it, not a sample, to judge a shortcut.
 
 ## 5. Quality bar (all enforced)
 
