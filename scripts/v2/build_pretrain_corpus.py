@@ -1,0 +1,346 @@
+"""Build a resumable pretraining corpus as uint16 shards.
+
+Designed for a low-RAM CPU box (Colab free: 2 vCPU / 12 GB) and a persistent
+Drive directory. Each shard is immutable and checksummed; the manifest lets a
+new session resume by skipping already-consumed documents per source.
+
+Usage:
+    python -m scripts.v2.build_pretrain_corpus \
+        --out /content/drive/MyDrive/rapport_corpus \
+        --tokenizer /content/drive/MyDrive/rapport_corpus/input/tokenizer \
+        --domain-parquet /content/drive/MyDrive/rapport_corpus/input/train.parquet \
+        --target-tokens 300000000 --shard-tokens 50000000
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Iterable, Iterator
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import numpy as np  # noqa: E402
+
+from src.v2.tokenizer import V2Tokenizer  # noqa: E402
+
+PII = re.compile(
+    r"[\w.+-]+@[\w-]+\.[\w.-]+|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]?){13,19}\b"
+)
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SPACE = re.compile(r"[ \t]+")
+BLANKLINES = re.compile(r"\n{3,}")
+WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
+
+
+def clean(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = CONTROL.sub(" ", text)
+    text = SPACE.sub(" ", text)
+    text = BLANKLINES.sub("\n\n", text)
+    return text.strip()
+
+
+def quality_ok(text: str) -> bool:
+    if not 200 <= len(text) <= 200_000:
+        return False
+    words = WORD.findall(text)
+    if len(words) < 50:
+        return False
+    mean_len = sum(len(w) for w in words) / len(words)
+    if not 3.0 <= mean_len <= 12.0:
+        return False
+    if len(set(w.lower() for w in words)) / len(words) < 0.10:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines:
+        repeated = len(lines) - len(set(lines))
+        if repeated / len(lines) > 0.20:
+            return False
+    if PII.search(text):
+        return False
+    return True
+
+
+def head_tail(text: str, max_words: int = 1200) -> str:
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    head = int(max_words * 0.6)
+    tail = max_words - head
+    return " ".join(words[:head] + ["…"] + words[-tail:])
+
+
+def doc_hash(text: str) -> bytes:
+    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+
+
+def source_fingerprint(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+
+def iter_domain(path: str, skip_docs: int = 0) -> Iterator[str]:
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(path, columns=["goal", "state", "options"])
+    for index, row in enumerate(table.to_pylist()):
+        if index < skip_docs:
+            continue
+        options = row.get("options") or []
+        yield clean(str(row.get("state", "")) + "\n\n" + "\n".join(str(o) for o in options))
+
+
+def iter_fineweb(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "HuggingFaceFW/fineweb-edu", "sample-100BT", streaming=True, split="train"
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield text
+
+
+def iter_wikipedia(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(
+        "wikipedia", "20220301.en", streaming=True, split="train"
+    )
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield text[:80_000]
+
+
+def iter_pg19(skip_docs: int = 0) -> Iterator[str]:
+    from datasets import load_dataset
+
+    dataset = load_dataset("deepmind/pg19", streaming=True, split="train")
+    for index, record in enumerate(dataset):
+        if index < skip_docs:
+            continue
+        text = record.get("text")
+        if isinstance(text, str):
+            yield text
+
+
+SOURCES = {
+    "domain": (iter_domain, "v3-domain"),
+    "fineweb": (iter_fineweb, "HuggingFaceFW/fineweb-edu sample-100BT (ODC-BY-1.0)"),
+    "wikipedia": (iter_wikipedia, "wikipedia 20220301.en (CC-BY-SA-4.0)"),
+    "pg19": (iter_pg19, "deepmind/pg19 (Apache-2.0)"),
+}
+
+
+# ---------------------------------------------------------------------------
+# Shard writer
+# ---------------------------------------------------------------------------
+
+
+class ShardWriter:
+    def __init__(
+        self,
+        out_dir: Path,
+        tokenizer: V2Tokenizer,
+        shard_tokens: int,
+        target_tokens: int,
+    ) -> None:
+        self.out = out_dir
+        self.shards_dir = out_dir / "shards"
+        self.shards_dir.mkdir(parents=True, exist_ok=True)
+        self.tok = tokenizer
+        self.shard_tokens = shard_tokens
+        self.target_tokens = target_tokens
+        self.manifest_path = out_dir / "manifest.json"
+        self.manifest = self._load_manifest()
+        self.buffer: list[int] = []
+        self.doc_ends: list[int] = []
+        self.shard_index = len(self.manifest.get("shards", []))
+        self.tokens = int(self.manifest.get("tokens", 0))
+        self.docs = int(self.manifest.get("docs", 0))
+        self.seen_hashes = set()
+
+    def _load_manifest(self) -> dict:
+        if self.manifest_path.is_file():
+            payload = json.loads(self.manifest_path.read_text())
+            print(
+                f"[resume] {payload.get('tokens', 0)} tokens, "
+                f"{len(payload.get('shards', []))} shards",
+                flush=True,
+            )
+            return payload
+        return {
+            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tokenizer_sha256": source_fingerprint(str(self.out / "input/tokenizer/tokenizer.json"))
+            if (self.out / "input/tokenizer/tokenizer.json").is_file()
+            else None,
+            "vocab_size": self.tok.vocab_size,
+            "shard_tokens": self.shard_tokens,
+            "target_tokens": self.target_tokens,
+            "shards": [],
+            "sources": {},
+            "tokens": 0,
+            "docs": 0,
+        }
+
+    def add(self, text: str) -> bool:
+        if len(self.buffer) >= self.shard_tokens:
+            self.flush()
+        if self.tokens >= self.target_tokens:
+            return False
+        text = clean(text)
+        if not quality_ok(text):
+            return False
+        key = doc_hash(text)
+        if key in self.seen_hashes:
+            return False
+        ids = self.tok.encode_text(head_tail(text, 1200))
+        if not ids:
+            return False
+        ids = ids[:2048]
+        self.seen_hashes.add(key)
+        self.buffer.extend(int(i) for i in ids)
+        self.buffer.append(int(self.tok.sep_id))
+        self.doc_ends.append(len(self.buffer))
+        self.tokens += len(ids) + 1
+        self.docs += 1
+        return True
+
+    def flush(self) -> None:
+        if not self.buffer:
+            return
+        index = self.shard_index
+        bin_path = self.shards_dir / f"tokens_{index:05d}.bin"
+        idx_path = self.shards_dir / f"docs_{index:05d}.npy"
+        arr = np.asarray(self.buffer, dtype=np.uint16)
+        offsets = np.asarray(self.doc_ends, dtype=np.int32)
+        tmp_bin = bin_path.with_suffix(".bin.tmp")
+        tmp_idx = idx_path.with_suffix(".npy.tmp.npy")
+        arr.tofile(tmp_bin)
+        with open(tmp_idx, "wb") as handle:
+            np.save(handle, offsets)
+        os.replace(tmp_bin, bin_path)
+        os.replace(tmp_idx, idx_path)
+        sha = source_fingerprint(str(bin_path))
+        self.manifest.setdefault("shards", []).append(
+            {
+                "file": bin_path.name,
+                "offsets": idx_path.name,
+                "tokens": int(arr.size),
+                "docs": int(offsets.size),
+                "sha256": sha,
+            }
+        )
+        self.manifest["tokens"] = self.tokens
+        self.manifest["docs"] = self.docs
+        self.manifest_path.write_text(json.dumps(self.manifest, indent=2))
+        print(
+            f"[shard {index}] {arr.size} tokens, {offsets.size} docs -> {bin_path.name}",
+            flush=True,
+        )
+        self.buffer = []
+        self.doc_ends = []
+        self.shard_index += 1
+
+    def close(self) -> None:
+        self.flush()
+        self.manifest["tokens"] = self.tokens
+        self.manifest["docs"] = self.docs
+        self.manifest["finished"] = self.tokens >= self.target_tokens
+        self.manifest_path.write_text(json.dumps(self.manifest, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--tokenizer", required=True)
+    parser.add_argument("--domain-parquet", default="")
+    parser.add_argument("--target-tokens", type=int, default=300_000_000)
+    parser.add_argument("--shard-tokens", type=int, default=50_000_000)
+    parser.add_argument("--domain-quota", type=int, default=75_000_000)
+    parser.add_argument("--fineweb-quota", type=int, default=120_000_000)
+    parser.add_argument("--wikipedia-quota", type=int, default=60_000_000)
+    parser.add_argument("--pg19-quota", type=int, default=45_000_000)
+    args = parser.parse_args()
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tokenizer = V2Tokenizer.load(args.tokenizer)
+    writer = ShardWriter(out, tokenizer, args.shard_tokens, args.target_tokens)
+
+    plan = [
+        ("domain", args.domain_quota),
+        ("fineweb", args.fineweb_quota),
+        ("wikipedia", args.wikipedia_quota),
+        ("pg19", args.pg19_quota),
+    ]
+    for name, quota in plan:
+        if writer.tokens >= args.target_tokens:
+            break
+        state = writer.manifest.setdefault("sources", {}).setdefault(
+            name, {"docs": 0, "raw_docs": 0, "tokens": 0, "license": SOURCES[name][1]}
+        )
+        skip = int(state.get("raw_docs", 0))
+        produced = int(state.get("tokens", 0))
+        print(f"[source {name}] resume docs={skip} tokens={produced} quota={quota}", flush=True)
+        if name == "domain" and not args.domain_parquet:
+            print("[source domain] skipped: no --domain-parquet", flush=True)
+            continue
+        iterator = (
+            SOURCES[name][0](args.domain_parquet, skip_docs=skip)
+            if name == "domain"
+            else SOURCES[name][0](skip_docs=skip)
+        )
+        for text in iterator:
+            if writer.tokens >= args.target_tokens or produced >= quota:
+                break
+            state["raw_docs"] = int(state.get("raw_docs", 0)) + 1
+            before = writer.tokens
+            if writer.add(text):
+                state["docs"] = int(state.get("docs", 0)) + 1
+                state["tokens"] = produced + (writer.tokens - before)
+                produced = state["tokens"]
+            if state["raw_docs"] % 2000 == 0:
+                writer.manifest["sources"][name] = state
+                writer.manifest_path.write_text(json.dumps(writer.manifest, indent=2))
+                print(
+                    f"[source {name}] raw={state['raw_docs']} kept={state['docs']} "
+                    f"tokens={state['tokens']}",
+                    flush=True,
+                )
+        writer.manifest["sources"][name] = state
+        writer.manifest_path.write_text(json.dumps(writer.manifest, indent=2))
+        print(f"[source {name}] done tokens={state['tokens']}", flush=True)
+
+    writer.close()
+    print(
+        f"[done] tokens={writer.tokens} docs={writer.docs} shards={writer.shard_index}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
