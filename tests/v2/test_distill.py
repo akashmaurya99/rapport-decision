@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import sys
 
 import pytest
@@ -74,7 +75,7 @@ def test_every_generated_row_is_valid_and_reverified():
 def test_probability_polarity_is_supported_first():
     supported = D.make_row(
         "probability",
-        "Claim: the sum of 2 and 3 is 5.\nEvidence: 2 + 3 = 5.",
+        "Claim: the sum of 2 and 3 is exactly 5.\nEvidence: 2 + 3 = 5.",
         list(D.PROBABILITY_OPTIONS),
         {"gold": 0},
         generator="test",
@@ -82,7 +83,7 @@ def test_probability_polarity_is_supported_first():
     )
     contradicted = D.make_row(
         "probability",
-        "Claim: the sum of 2 and 3 is 6.\nEvidence: 2 + 3 = 5.",
+        "Claim: the sum of 2 and 3 is exactly 6.\nEvidence: 2 + 3 = 5.",
         list(D.PROBABILITY_OPTIONS),
         {"gold": 1},
         generator="test",
@@ -127,7 +128,12 @@ def test_scoring_labels_are_exact_rubric_fractions():
         points = [line[2:] for line in row["state"].splitlines() if line.startswith("- ")]
         assert len(points) == 3
         for option, score in zip(row["options"], row["labels"]["scores"]):
-            present = sum(1 for point in points if point.lower() in option.lower())
+            sentences = re.split(r"(?<=[.!?])\s+", option)
+            present = sum(
+                1
+                for point in points
+                if any(D._affirmative(sentence, point) for sentence in sentences)
+            )
             assert score == pytest.approx(present / 3.0)
 
 
@@ -268,7 +274,7 @@ def test_build_cli_repairs_polarity_and_keeps_eval_real(tmp_path, monkeypatch):
 
     manifest = json.loads((out_dir / "manifest.json").read_text())
     assert manifest["label_fixes"]["probability_polarity_v1"]["rows"] == 2
-    assert manifest["distill"]["policy"]["risk_rows"] == 0
+    assert manifest["distill"]["policy"]["synthetic_risk_rows"] == 0
     assert manifest["eval_splits_have_no_synthetic_rows"] is True
     train = pq.read_table(out_dir / "train.parquet").to_pylist()
     synthetic = [row for row in train if row.get("synthetic")]
@@ -279,3 +285,65 @@ def test_build_cli_repairs_polarity_and_keeps_eval_real(tmp_path, monkeypatch):
     # The repair is a real flip, and it is recorded per row.
     repaired = [row for row in train if row.get("label_fix") == "probability_polarity_v1"]
     assert repaired and all(row["labels"]["gold"] == 0 for row in repaired)
+
+
+def test_generation_reaches_the_exact_budget():
+    rows, report = D.generate(REAL_COUNTS, max_share=0.10, seed=5)
+    assert len(rows) == sum(report.plan.values())
+    assert report.final_counts == {
+        family: sum(1 for row in rows if row["family"] == family)
+        for family in report.final_counts
+    }
+
+
+def test_shortcut_rules_do_not_solve_the_generated_families():
+    rows, report = D.generate(REAL_COUNTS, max_share=0.05, seed=9)
+    audit = report.shortcut_audit["rules"]
+    # "the evidence contains a multiplication sign" used to predict the label
+    # perfectly. It must now be at chance.
+    assert audit["probability_evidence_marker"]["accuracy"] < 0.6
+    # "any capital sentence means answerable" must fail on the wrong-entity rows.
+    assert audit["abstention_any_capital_sentence"]["accuracy"] < 0.85
+    # Substring counting must be useless once options contain negated mentions.
+    assert audit["scoring_count_any_mention"]["mislabel_rate"] > 0.9
+
+
+def test_binary_labels_are_balanced():
+    rows, _ = D.generate(REAL_COUNTS, max_share=0.05, seed=4)
+    for family, option_positive in (
+        ("probability", D.PROBABILITY_OPTIONS[0]),
+        ("abstention", D.ABSTENTION_OPTIONS[0]),
+    ):
+        members = [row for row in rows if row["family"] == family]
+        positive = sum(1 for row in members if row["options"][row["labels"]["gold"]] == option_positive)
+        share = positive / len(members)
+        assert 0.4 <= share <= 0.6, (family, share)
+
+
+def test_scoring_verifier_ignores_negated_mentions():
+    state = "Required points for a release checklist:\n- a rollback step\n- a canary stage\n- a sign-off"
+    # The option mentions all three phrases, but two are negated, so the true
+    # coverage is 1/3 and a substring counter would score it 1.0.
+    option = (
+        "The response covers a rollback step. "
+        "It does not cover a canary stage. "
+        "The reply omits a sign-off."
+    )
+    row = D.make_row(
+        "scoring", state, [option, "The response covers nothing relevant."],
+        {"scores": [1 / 3, 0.0]}, generator="test", verified_by="test",
+    )
+    assert row is not None and D.verify_scoring(row)
+    wrong = dict(row, labels={"scores": [1.0, 0.0]})
+    assert not D.verify_scoring(wrong)
+
+
+def test_choice_distractors_are_not_all_near_the_answer():
+    rows, _ = D.generate(REAL_COUNTS, max_share=0.02, seed=6)
+    for row in (r for r in rows if r["family"] == "choice"):
+        values = [int(option) for option in row["options"]]
+        answer = values[row["labels"]["gold"]]
+        others = [value for index, value in enumerate(values) if index != row["labels"]["gold"]]
+        # At least one distractor must be far: otherwise the task collapses to
+        # "pick the middle of three adjacent numbers".
+        assert max(abs(value - answer) for value in others) >= 4, row["state"]

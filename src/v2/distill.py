@@ -200,13 +200,21 @@ def _fill(
 
 # ---------------------------------------------------------------------------
 # probability: claim vs. provided evidence
+#
+# Surface form must not predict the label. Each surface marker below appears
+# with both labels, so "contains ×" or "says divisible" is not a shortcut:
+#   * comparison claims: "greater than" / "less than" / "exactly"
+#   * divisibility claims: "is divisible" and "is not divisible"
+#   * primality claims: "is prime" and "is composite"
 # ---------------------------------------------------------------------------
 
-_SUM_CLAIM = re.compile(r"^Claim: the sum of (\d+) and (\d+) is (\d+)\.$")
+_SUM_CMP_CLAIM = re.compile(
+    r"^Claim: the sum of (\d+) and (\d+) is (greater than|less than|exactly) (\d+)\.$"
+)
 _SUM_EVIDENCE = re.compile(r"^Evidence: (\d+) \+ (\d+) = (\d+)\.$")
-_DIV_CLAIM = re.compile(r"^Claim: (\d+) is divisible by (\d+)\.$")
+_DIV_CLAIM = re.compile(r"^Claim: (\d+) is (not )?divisible by (\d+)\.$")
 _DIV_EVIDENCE = re.compile(r"^Evidence: (\d+) = (\d+) × (\d+) \+ (\d+)\.$")
-_PRIME_CLAIM = re.compile(r"^Claim: (\d+) is prime\.$")
+_PRIME_CLAIM = re.compile(r"^Claim: (\d+) is (prime|composite)\.$")
 _PRIME_FACTOR = re.compile(r"^Evidence: (\d+) = (\d+) × (\d+)\.$")
 _PRIME_SEARCH = re.compile(r"^Evidence: (\d+) has no divisor between 2 and (\d+)\.$")
 
@@ -228,6 +236,23 @@ def _split_claim_evidence(state: str) -> tuple[str, str]:
     return lines[0], lines[1] if len(lines) > 1 else ""
 
 
+def _evidence_says_prime(evidence: str, value: int) -> bool | None:
+    """Interpret an evidence line independently of the claim."""
+    factor = _PRIME_FACTOR.match(evidence)
+    if factor:
+        n, p, q = (int(part) for part in factor.groups())
+        if n != value or p < 2 or q < 2 or p * q != n:
+            return None
+        return False  # a proper factorisation proves compositeness
+    search = _PRIME_SEARCH.match(evidence)
+    if search:
+        n, limit = (int(part) for part in search.groups())
+        if n != value or limit != math.isqrt(value):
+            return None
+        return _is_prime(value)
+    return None
+
+
 def verify_probability(row: dict[str, Any]) -> bool:
     """Re-derive the gold label from the claim and the evidence text."""
     claim, evidence = _split_claim_evidence(row["state"])
@@ -237,23 +262,27 @@ def verify_probability(row: dict[str, Any]) -> bool:
     gold = row["labels"].get("gold")
     if not isinstance(gold, int) or not 0 <= gold < len(options):
         return False
-    gold_option = options[gold]
-    supported = gold_option == PROBABILITY_OPTIONS[0]
+    supported = options[gold] == PROBABILITY_OPTIONS[0]
 
-    match = _SUM_CLAIM.match(claim)
+    match = _SUM_CMP_CLAIM.match(claim)
     if match:
-        a, b, claimed = (int(value) for value in match.groups())
+        a, b, operator, claimed = match.group(1), match.group(2), match.group(3), int(match.group(4))
         ev = _SUM_EVIDENCE.match(evidence)
         if not ev:
             return False
-        ea, eb, total = (int(value) for value in ev.groups())
-        if (ea, eb) != (a, b) or ea + eb != total:
+        ea, eb, total = (int(part) for part in ev.groups())
+        if (ea, eb) != (int(a), int(b)) or ea + eb != total:
             return False
-        return supported == (claimed == total)
+        truth = {
+            "greater than": total > claimed,
+            "less than": total < claimed,
+            "exactly": total == claimed,
+        }[operator]
+        return supported == truth
 
     match = _DIV_CLAIM.match(claim)
     if match:
-        value, divisor = (int(part) for part in match.groups())
+        value, negated, divisor = int(match.group(1)), bool(match.group(2)), int(match.group(3))
         ev = _DIV_EVIDENCE.match(evidence)
         if not ev:
             return False
@@ -262,24 +291,17 @@ def verify_probability(row: dict[str, Any]) -> bool:
             return False
         if n != d * quotient + remainder:
             return False
-        return supported == (remainder == 0)
+        truth = (remainder != 0) if negated else (remainder == 0)
+        return supported == truth
 
     match = _PRIME_CLAIM.match(claim)
     if match:
-        value = int(match.group(1))
-        factor = _PRIME_FACTOR.match(evidence)
-        if factor:
-            n, p, q = (int(part) for part in factor.groups())
-            if n != value or p < 2 or q < 2 or p * q != n:
-                return False
-            return supported is False  # a proper factorisation refutes primality
-        search = _PRIME_SEARCH.match(evidence)
-        if not search:
+        value, form = int(match.group(1)), match.group(2)
+        evidence_prime = _evidence_says_prime(evidence, value)
+        if evidence_prime is None:
             return False
-        n, limit = (int(part) for part in search.groups())
-        if n != value or limit != math.isqrt(value):
-            return False
-        return supported == _is_prime(value)
+        truth = evidence_prime if form == "prime" else not evidence_prime
+        return supported == truth
     return False
 
 
@@ -289,27 +311,48 @@ _PRIMES: tuple[int, ...] = tuple(value for value in range(53, 4001) if _is_prime
 def _prob_sum(rng: random.Random) -> dict[str, Any] | None:
     a, b = rng.randint(12, 98), rng.randint(12, 98)
     total = a + b
-    delta = 0 if rng.random() < 0.5 else rng.choice([-3, -2, -1, 1, 2, 3])
-    state = f"Claim: the sum of {a} and {b} is {total + delta}.\nEvidence: {a} + {b} = {total}."
-    options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if delta == 0 else 1)
+    operator = rng.choice(("greater than", "less than", "exactly"))
+    if operator == "exactly":
+        delta = 0 if rng.random() < 0.5 else rng.choice([-3, -2, -1, 1, 2, 3])
+        claimed = total + delta
+    else:
+        delta = rng.randint(1, 9)
+        truth_true = rng.random() < 0.5
+        # "greater than" is true when claimed < total, "less than" when claimed > total.
+        if operator == "greater than":
+            claimed = total - delta if truth_true else total + delta
+        else:
+            claimed = total + delta if truth_true else total - delta
+    state = (
+        f"Claim: the sum of {a} and {b} is {operator} {claimed}.\n"
+        f"Evidence: {a} + {b} = {total}."
+    )
+    truth = {
+        "greater than": total > claimed,
+        "less than": total < claimed,
+        "exactly": total == claimed,
+    }[operator]
+    options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if truth else 1)
     return make_row(
         "probability", state, options, {"gold": gold},
-        generator="probability_sum", verified_by="rule:sum_equality",
+        generator="probability_comparison", verified_by="rule:sum_comparison",
     )
 
 
 def _prob_divisibility(rng: random.Random) -> dict[str, Any] | None:
     divisor = rng.randint(3, 12)
     quotient = rng.randint(4, 60)
-    # Half divisible, half not: a binary head trained on 80/20 evidence is a
-    # prior, not a decision rule.
     remainder = 0 if rng.random() < 0.5 else rng.randint(1, divisor - 1)
     value = divisor * quotient + remainder
+    negated = rng.random() < 0.5
+    wording = "is not divisible by" if negated else "is divisible by"
     state = (
-        f"Claim: {value} is divisible by {divisor}.\n"
+        f"Claim: {value} {wording} {divisor}.\n"
         f"Evidence: {value} = {divisor} × {quotient} + {remainder}."
     )
-    options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if remainder == 0 else 1)
+    divisible = remainder == 0
+    truth = (not divisible) if negated else divisible
+    options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if truth else 1)
     return make_row(
         "probability", state, options, {"gold": gold},
         generator="probability_divisibility", verified_by="rule:division_remainder",
@@ -319,15 +362,15 @@ def _prob_divisibility(rng: random.Random) -> dict[str, Any] | None:
 def _prob_primality(rng: random.Random) -> dict[str, Any] | None:
     if rng.random() < 0.5:
         value = rng.choice(_PRIMES)
-        state = (
-            f"Claim: {value} is prime.\n"
-            f"Evidence: {value} has no divisor between 2 and {math.isqrt(value)}."
-        )
+        evidence = f"Evidence: {value} has no divisor between 2 and {math.isqrt(value)}."
     else:
         p, q = rng.randint(3, 43), rng.randint(3, 43)
         value = p * q
-        state = f"Claim: {value} is prime.\nEvidence: {value} = {p} × {q}."
-    options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if _is_prime(value) else 1)
+        evidence = f"Evidence: {value} = {p} × {q}."
+    form = rng.choice(("prime", "composite"))
+    state = f"Claim: {value} is {form}.\n{evidence}"
+    truth = _is_prime(value) if form == "prime" else not _is_prime(value)
+    options, gold = _shuffled(rng, PROBABILITY_OPTIONS, 0 if truth else 1)
     return make_row(
         "probability", state, options, {"gold": gold},
         generator="probability_primality", verified_by="rule:primality",
@@ -341,6 +384,14 @@ def gen_probability(rng: random.Random, count: int) -> list[Candidate]:
 
 # ---------------------------------------------------------------------------
 # abstention: is the decisive fact present?
+#
+# Three cases, all of which name the asked city:
+#   sufficient    -- "<city> is the capital of <country>" is present
+#   filler        -- only non-decisive facts about that city
+#   wrong_entity  -- the context states the capital of the country for a
+#                    *different* city, so "is the capital of" is present but does
+#                    not answer this question
+# Case 3 is the hard negative: the surface marker no longer implies the label.
 # ---------------------------------------------------------------------------
 
 CAPITALS: tuple[tuple[str, str, str], ...] = (
@@ -366,9 +417,28 @@ CAPITALS: tuple[tuple[str, str, str], ...] = (
 _CAPITAL_FACT = "{city} is the capital of {country}."
 _QUESTION = "Which country is {city} the capital of?"
 
+FILLERS: tuple[str, ...] = (
+    "{city} sits on {water} and has been continuously inhabited for centuries.",
+    "The historic centre of {city} is a protected heritage district.",
+    "{city} and its metropolitan area are home to several universities and museums.",
+    "Municipal records from {city} describe rapid growth in the last century.",
+    "The economy of {city} mixes public administration, services and logistics.",
+    "A tram network connects the older districts of {city} with the outer suburbs.",
+    "The port of {city} handles both freight and a growing volume of regional tourism.",
+    "Rainfall in {city} is concentrated in two distinct seasons.",
+    "Several national institutions moved their headquarters to {city} in the 1960s.",
+    "{city} hosts an international film festival every autumn.",
+    "A ring road built in the 1970s still shapes commuting in {city}.",
+    "The central station of {city} was rebuilt after a fire in the nineteenth century.",
+    "Local archives in {city} record a long history of shipbuilding and trade.",
+    "A university hospital and three research institutes anchor the north side of {city}.",
+    "The old market square of {city} hosts a weekly farmers' market.",
+    "Regional rail electrification reached {city} in stages over two decades.",
+)
+
 
 def verify_abstention(row: dict[str, Any]) -> bool:
-    """Check the gold against whether the decisive sentence is actually present."""
+    """Check the gold against whether the decisive sentence for *this* city exists."""
     state = row["state"]
     match = re.search(r"Question: Which country is (.+?) the capital of\?$", state)
     if not match:
@@ -378,68 +448,65 @@ def verify_abstention(row: dict[str, Any]) -> bool:
     country = lookup.get(city)
     if country is None:
         return False
-    decisive = _CAPITAL_FACT.format(city=city, country=country)
-    present = decisive in state
-    gold_option = row["options"][row["labels"]["gold"]]
-    if set(row["options"]) != set(ABSTENTION_OPTIONS):
+    if len(row["options"]) != 2 or set(row["options"]) != set(ABSTENTION_OPTIONS):
         return False
-    return gold_option == ABSTENTION_OPTIONS[0] if present else gold_option == ABSTENTION_OPTIONS[1]
-
-
-FILLERS: tuple[str, ...] = (
-    "The city sits on {water} and has been continuously inhabited for centuries.",
-    "Its historic centre is a protected heritage district.",
-    "The metropolitan area is home to several universities and museums.",
-    "Municipal records describe a period of rapid growth in the last century.",
-    "The local economy mixes public administration, services and logistics.",
-    "A tram network connects the older districts with the outer suburbs.",
-    "The port handles both freight and a growing volume of regional tourism.",
-    "Annual rainfall is concentrated in two distinct seasons.",
-    "Several national institutions moved their headquarters there in the 1960s.",
-    "The city hosts an international film festival every autumn.",
-    "A ring road built in the 1970s still shapes commuting patterns.",
-    "The central station was rebuilt after a fire in the nineteenth century.",
-    "Local archives record a long history of shipbuilding and trade.",
-    "A university hospital and three research institutes anchor the north side.",
-    "The old market square hosts a weekly farmers' market.",
-    "Regional rail electrification was completed in stages over two decades.",
-)
+    gold = row["labels"].get("gold")
+    if not isinstance(gold, int) or not 0 <= gold < 2:
+        return False
+    present = _CAPITAL_FACT.format(city=city, country=country) in state
+    gold_option = row["options"][gold]
+    return gold_option == (ABSTENTION_OPTIONS[0] if present else ABSTENTION_OPTIONS[1])
 
 
 def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
-    def builder(sufficient: bool):
+    def builder(case: str):
         def build(r: random.Random) -> dict[str, Any] | None:
-            city, country, water = CAPITALS[r.randrange(len(CAPITALS))]
-            sentences = [filler.format(water=water) for filler in r.sample(FILLERS, 2)]
-            if sufficient:
+            index = r.randrange(len(CAPITALS))
+            city, country, water = CAPITALS[index]
+            sentences = [
+                filler.format(city=city, water=water) for filler in r.sample(FILLERS, 2)
+            ]
+            if case == "sufficient":
                 sentences.insert(
                     r.randrange(len(sentences) + 1),
                     _CAPITAL_FACT.format(city=city, country=country),
+                )
+            elif case == "wrong_entity":
+                other = CAPITALS[(index + r.randrange(1, len(CAPITALS))) % len(CAPITALS)]
+                other_city, other_country = other[0], other[1]
+                sentences.insert(
+                    r.randrange(len(sentences) + 1),
+                    _CAPITAL_FACT.format(city=other_city, country=other_country),
                 )
             state = (
                 "Context: " + " ".join(sentences)
                 + "\n\nQuestion: " + _QUESTION.format(city=city)
             )
+            sufficient = case == "sufficient"
             options, gold = _shuffled(r, ABSTENTION_OPTIONS, 0 if sufficient else 1)
             return make_row(
                 "abstention", state, options, {"gold": gold},
-                generator="abstention_evidence", verified_by="rule:decisive_fact_present",
+                generator=f"abstention_{case}", verified_by="rule:decisive_fact_for_entity",
             )
 
         return build
 
-    # Build the two branches separately and interleave them. Drawing 50/50 and
-    # deduplicating afterwards drifts to 62/38 because the insufficient branch
-    # has a smaller unique space, and a binary head trained on that is a prior.
-    half = count // 2
-    yes = _fill(rng, half, builder(True), verify_abstention)
-    no = _fill(rng, count - half, builder(False), verify_abstention)
+    # Build each case separately and interleave: drawing at random then
+    # deduplicating drifts, because the cases have different state spaces.
+    # Sufficient gets two shares so the head sees ~50/50, close to SQuAD 2.0's
+    # answerable rate, instead of a 1/3 prior toward abstaining.
+    quarter = count // 4
+    parts = [
+        _fill(rng, quarter, builder("sufficient"), verify_abstention),
+        _fill(rng, quarter, builder("wrong_entity"), verify_abstention),
+        _fill(rng, quarter, builder("filler"), verify_abstention),
+        _fill(rng, count - 3 * quarter, builder("sufficient"), verify_abstention),
+    ]
     out: list[Candidate] = []
-    for index in range(max(len(yes), len(no))):
-        if index < len(yes):
-            out.append(yes[index])
-        if index < len(no):
-            out.append(no[index])
+    for index in range(max(len(part) for part in parts)):
+        for part in parts:
+            if index < len(part):
+                out.append(part[index])
     return out[:count]
 
 
@@ -449,7 +516,7 @@ def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
 
 _CRATES = re.compile(
     r"^A warehouse ships (\d+) crates in the morning and (\d+) crates in the "
-    r"afternoon, then returns (\d+) damaged crates\. How many crates remain\?$"
+    r"afternoon, after which (\d+) damaged crates are returned\. How many crates remain\?$"
 )
 _BUDGET = re.compile(
     r"^A team has (\d+) dollars of budget\. It spends (\d+) dollars on hardware "
@@ -489,31 +556,45 @@ def verify_choice(row: dict[str, Any]) -> bool:
         values = [int(option) for option in options]
     except ValueError:
         return False
-    # Exactly one option may equal the computed answer, and it must be the gold.
     return values.count(expected) == 1 and values[gold] == expected
 
 
-def _distractors(rng: random.Random, answer: int, candidates: Iterable[int]) -> list[int] | None:
-    pool = [value for value in candidates if value != answer and value >= 0]
-    rng.shuffle(pool)
+def _distractors(
+    rng: random.Random, answer: int, slips: list[int], near_miss: bool
+) -> list[int] | None:
+    """Two reasoning-slip values plus (optionally) one near miss.
+
+    The earlier version could produce three options within +-2 of the answer,
+    which turns the task into "pick the middle value" instead of arithmetic.
+    """
+    valid = [value for value in slips if value != answer and value >= 0]
+    rng.shuffle(valid)
     picked: list[int] = []
-    for value in pool:
+    for value in valid:
         if value not in picked:
             picked.append(value)
-        if len(picked) == 3:
-            return picked
-    # Fall back to nearby integers that are still wrong.
-    offset = 1
-    while len(picked) < 3:
-        for value in (answer - offset, answer + offset):
-            if value != answer and value >= 0 and value not in picked:
-                picked.append(value)
-            if len(picked) == 3:
+        if len(picked) == 2:
+            break
+    while len(picked) < 2:
+        candidate = answer + rng.choice([-7, -5, 5, 7, 11, 13])
+        if candidate >= 0 and candidate not in picked:
+            picked.append(candidate)
+    if near_miss:
+        candidate = answer + rng.choice([-1, 1])
+        if candidate >= 0 and candidate not in picked:
+            picked.append(candidate)
+    else:
+        for candidate in (answer * 2, answer + 17, answer - 9):
+            if candidate != answer and candidate >= 0 and candidate not in picked:
+                picked.append(candidate)
                 break
-        offset += 1
-        if offset > 50:
-            return None
-    return picked[:3]
+    while len(picked) < 3:
+        candidate = answer + rng.choice([-3, 3, 9, 21])
+        if candidate >= 0 and candidate not in picked:
+            picked.append(candidate)
+        if len(set(picked)) == 3:
+            break
+    return picked[:3] if len(picked) == 3 else None
 
 
 def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
@@ -525,12 +606,11 @@ def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
             answer = a + b - c
             state = (
                 f"A warehouse ships {a} crates in the morning and {b} crates in "
-                f"the afternoon, then returns {c} damaged crates. "
+                f"the afternoon, after which {c} damaged crates are returned. "
                 f"How many crates remain?"
             )
-            candidates = [a + b, a - b - c, a + b - c - 1, a + b - c + 1, a + b + c]
+            slips = [a + b, a - b - c, a + b + c, a - b, b - c]
             goal = "Select the number of crates that remain."
-            slip = "forgot the returned crates"
         elif template == "budget":
             a = r.randint(400, 900)
             b = r.randint(80, a // 2)
@@ -540,9 +620,8 @@ def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
                 f"A team has {a} dollars of budget. It spends {b} dollars on "
                 f"hardware and {c} dollars on software. How many dollars are left?"
             )
-            candidates = [a - b, a + b - c, a - b + c, a - b - c - 1, a - b - c + 1]
+            slips = [a - b, a + b - c, a - b + c, b + c, a - c]
             goal = "Select the remaining budget."
-            slip = "wrong sign on a spend"
         else:
             a, b, c = r.randint(12, 60), r.randint(12, 60), r.randint(12, 60)
             answer = a + b + c
@@ -550,26 +629,29 @@ def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
                 f"A student reads {a} pages on Monday, {b} pages on Tuesday and "
                 f"{c} pages on Wednesday. How many pages were read in total?"
             )
-            candidates = [a + b, max(0, a * b - c), a + b + c - 10, a + b + c + 10, a + b + c - 1]
+            slips = [a + b, max(0, a * b - c), max(a, b) + c, a + c, a * b + c]
             goal = "Select the total number of pages read."
-            slip = "dropped one day"
         if answer < 0:
             return None
-        wrong = _distractors(r, answer, candidates)
+        wrong = _distractors(r, answer, slips, near_miss=r.random() < 0.5)
         if not wrong:
             return None
         options, gold = _shuffled(r, [str(value) for value in [answer, *wrong]], 0)
         return make_row(
             "choice", state, options, {"gold": gold}, goal=goal,
             generator=f"choice_{template}", verified_by="rule:recomputed_arithmetic",
-            extra={"distractor_source": slip},
         )
 
     return _fill(rng, count, build, verify_choice)
 
 
 # ---------------------------------------------------------------------------
-# scoring: verified rubric coverage
+# scoring: verified rubric coverage, with negated mentions
+#
+# Options are prose replies made of one sentence per required point, each
+# affirmative or negated. A model that counts substring occurrences gets it
+# wrong; it has to read the negation. The verifier only counts affirmative
+# mentions, in a clause that is not negated.
 # ---------------------------------------------------------------------------
 
 RUBRIC_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -635,9 +717,41 @@ RUBRIC_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "a remediation owner", "a re-audit date", "a reporting format")),
 )
 
+_NEGATION_CUES = (
+    "does not", "doesn't", "did not", "no ", "not ", "never", "without",
+    "lacks", "missing", "omits", "fails to",
+)
+_AFFIRMATIVE = (
+    "The response covers {point}.",
+    "It addresses {point}.",
+    "The reply includes {point}.",
+)
+_NEGATED = (
+    "The response does not cover {point}.",
+    "It does not address {point}.",
+    "The reply omits {point}.",
+)
+_TRAILERS = (
+    "The remaining sections are unchanged.",
+    "The overall structure follows the last revision.",
+    "No other changes were made.",
+    "Formatting matches the previous draft.",
+)
+
+
+def _affirmative(sentence: str, point: str) -> bool:
+    """True if ``sentence`` mentions ``point`` in a non-negated clause."""
+    lowered = sentence.lower()
+    index = lowered.find(point.lower())
+    if index < 0:
+        return False
+    prefix = lowered[:index]
+    clause = re.split(r"[.;,]", prefix)[-1]
+    return not any(cue in clause for cue in _NEGATION_CUES)
+
 
 def verify_scoring(row: dict[str, Any]) -> bool:
-    """Recount the required points present in each option and compare to scores."""
+    """Recount affirmative point mentions and compare to the recorded score."""
     state = row["state"]
     points = re.findall(r"^- (.+)$", state, flags=re.MULTILINE)
     if len(points) != 3:
@@ -647,18 +761,13 @@ def verify_scoring(row: dict[str, Any]) -> bool:
     if len(scores) != len(options):
         return False
     for option, score in zip(options, scores):
-        present = sum(1 for point in points if point.lower() in option.lower())
+        sentences = re.split(r"(?<=[.!?])\s+", option)
+        present = sum(
+            1 for point in points if any(_affirmative(sentence, point) for sentence in sentences)
+        )
         if abs(float(score) - present / len(points)) > 1e-9:
             return False
     return True
-
-
-_COVER_PHRASES: tuple[str, ...] = (
-    "For {topic}, the response addresses {points}.",
-    "The response covers {points} for {topic}.",
-    "On {topic}, it addresses {points}.",
-    "The answer mentions {points} for {topic}.",
-)
 
 
 def gen_scoring(rng: random.Random, count: int) -> list[Candidate]:
@@ -669,15 +778,17 @@ def gen_scoring(rng: random.Random, count: int) -> list[Candidate]:
         k_values = sorted(r.sample([0, 1, 2, 3], 3))
         options: list[str] = []
         scores: list[float] = []
-        phrase = r.choice(_COVER_PHRASES)
         for k in k_values:
-            if k == 0:
-                text = f"The response does not address the requirements for {topic}."
-            else:
-                mentioned = list(points[:k])
-                r.shuffle(mentioned)
-                text = phrase.format(topic=topic, points=", ".join(mentioned))
-            options.append(text)
+            affirmative = list(points[:k])
+            negated = list(points[k:])
+            r.shuffle(affirmative)
+            r.shuffle(negated)
+            sentences = [
+                r.choice(_AFFIRMATIVE).format(point=point) for point in affirmative
+            ] + [r.choice(_NEGATED).format(point=point) for point in negated]
+            r.shuffle(sentences)
+            sentences.append(r.choice(_TRAILERS))
+            options.append(" ".join(sentences))
             scores.append(k / 3.0)
         state = (
             f"Required points for {topic}:\n"
@@ -690,7 +801,7 @@ def gen_scoring(rng: random.Random, count: int) -> list[Candidate]:
         return make_row(
             "scoring", state, options, {"scores": scores},
             goal=f"Rate how completely the response covers the required points for {topic}, from 0 to 1.",
-            generator="scoring_rubric", verified_by="rule:rubric_coverage_count",
+            generator="scoring_rubric", verified_by="rule:affirmative_coverage",
         )
 
     return _fill(rng, count, build, verify_scoring)
@@ -927,6 +1038,69 @@ def ingest_teacher(
     return kept, stats
 
 
+def shortcut_report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Measure how well trivial surface rules solve each generated family.
+
+    A synthetic family that can be solved by "does the string × appear" teaches
+    a token pattern, not the task. These numbers are recorded with every build so
+    a regression is visible instead of being discovered after training.
+    """
+    families: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        families.setdefault(row["family"], []).append(row)
+    report: dict[str, Any] = {
+        "unique_states": {
+            family: {"rows": len(members), "unique_states": len({r["state"] for r in members})}
+            for family, members in families.items()
+        },
+        "rules": {},
+    }
+
+    probability = families.get("probability", [])
+    if probability:
+        hits = 0
+        for row in probability:
+            lines = row["state"].split("\n", 1)
+            evidence = lines[1] if len(lines) > 1 else ""
+            predicted = 0 if "×" not in evidence else 1  # naive marker rule
+            hits += row["options"][row["labels"]["gold"]] == PROBABILITY_OPTIONS[predicted]
+        report["rules"]["probability_evidence_marker"] = {
+            "accuracy": round(hits / len(probability), 4),
+            "chance": 0.5,
+        }
+
+    abstention = families.get("abstention", [])
+    if abstention:
+        hits = 0
+        for row in abstention:
+            predicted = 0 if "is the capital of" in row["state"] else 1
+            hits += row["options"][row["labels"]["gold"]] == ABSTENTION_OPTIONS[predicted]
+        report["rules"]["abstention_any_capital_sentence"] = {
+            "accuracy": round(hits / len(abstention), 4),
+            "note": "fails on contexts that name the capital of a different city",
+        }
+
+    scoring = families.get("scoring", [])
+    if scoring:
+        wrong = 0
+        for row in scoring:
+            points = [line[2:] for line in row["state"].splitlines() if line.startswith("- ")]
+            naive = [
+                sum(1 for point in points if point.lower() in option.lower()) / len(points)
+                for option in row["options"]
+            ]
+            if any(
+                abs(value - float(score)) > 1e-9
+                for value, score in zip(naive, row["labels"]["scores"])
+            ):
+                wrong += 1
+        report["rules"]["scoring_count_any_mention"] = {
+            "mislabel_rate": round(wrong / len(scoring), 4),
+            "note": "negated mentions break substring counting",
+        }
+    return report
+
+
 @dataclass
 class GenerationReport:
     per_generator: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -935,6 +1109,7 @@ class GenerationReport:
     duplicate: int = 0
     decontaminated: int = 0
     final_counts: dict[str, int] = field(default_factory=dict)
+    shortcut_audit: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -944,7 +1119,15 @@ class GenerationReport:
             "teacher": self.teacher,
             "duplicate": self.duplicate,
             "decontaminated": self.decontaminated,
+            "shortcut_audit": self.shortcut_audit,
         }
+
+
+def _safe_verify(candidate: Candidate) -> bool:
+    try:
+        return bool(candidate.verify(candidate.row))
+    except Exception:
+        return False
 
 
 def generate(
@@ -967,57 +1150,106 @@ def generate(
         weights=weights,
     )
     report.plan = plan
+    if not plan:
+        report.shortcut_audit = {}
+        return [], report
 
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, tuple[str, ...]]] = set()
+    counts: dict[str, int] = {family: 0 for family in plan}
+    report.per_generator = {
+        family: GenStats().as_dict() for family in plan
+    }
 
     teacher = list(teacher_rows or [])
     if teacher:
         accepted: list[dict[str, Any]] = []
-        counts: dict[str, int] = {}
         for row in teacher:
             family = row.get("family")
-            if family not in plan:
+            if family not in plan or counts.get(family, 0) >= plan[family]:
                 continue
-            if counts.get(family, 0) >= plan[family]:
+            key = row_key(row)
+            if key in seen:
                 continue
+            seen.add(key)
             counts[family] = counts.get(family, 0) + 1
             accepted.append(row)
         rows.extend(accepted)
         report.teacher = {"ingested": len(accepted), "offered": len(teacher)}
 
-    for family, target in plan.items():
-        remaining = target - sum(1 for row in rows if row["family"] == family)
-        if remaining <= 0:
-            continue
-        candidates = GENERATORS[family](random.Random(f"{seed}:{family}"), remaining)
-        stats = GenStats()
+    def absorb(family: str, candidates: Sequence[Candidate]) -> int:
+        kept = 0
         for candidate in candidates:
-            stats.generated += 1
-            try:
-                valid = candidate.verify(candidate.row)
-            except Exception:
-                valid = False
-            if not valid:
-                stats.rejected_verify += 1
-                continue
+            if counts[family] >= plan[family]:
+                break
             key = row_key(candidate.row)
             if key in seen:
-                stats.rejected_duplicate += 1
                 continue
             seen.add(key)
             rows.append(candidate.row)
-            stats.kept += 1
-        report.per_generator[family] = stats.as_dict()
+            counts[family] += 1
+            kept += 1
+        return kept
+
+    for family, target in plan.items():
+        need = target - counts[family]
+        if need <= 0:
+            continue
+        candidates = GENERATORS[family](random.Random(f"{seed}:{family}"), need)
+        verified = []
+        stats = report.per_generator[family]
+        for candidate in candidates:
+            stats["generated"] += 1
+            if _safe_verify(candidate):
+                verified.append(candidate)
+            else:
+                stats["rejected_verify"] += 1
+        kept = absorb(family, verified)
+        stats["kept"] += kept
+        stats["rejected_duplicate"] += len(verified) - kept
+
+    # Generators can underfill when two internal branches collide (the branches
+    # deduplicate independently). Top up rather than shipping 9.96% when 10% was
+    # requested; bounded rounds so a saturated family cannot spin forever.
+    target_total = sum(plan.values())
+    for round_no in range(1, 6):
+        if len(rows) >= target_total:
+            break
+        progressed = False
+        for family, target in plan.items():
+            need = target - counts[family]
+            if need <= 0:
+                continue
+            extra = GENERATORS[family](
+                random.Random(f"{seed}:{family}:topup{round_no}"), need
+            )
+            verified = []
+            stats = report.per_generator[family]
+            for candidate in extra:
+                stats["generated"] += 1
+                if _safe_verify(candidate):
+                    verified.append(candidate)
+                else:
+                    stats["rejected_verify"] += 1
+            kept = absorb(family, verified)
+            stats["kept"] += kept
+            stats["rejected_duplicate"] += len(verified) - kept
+            progressed = progressed or kept > 0
+        if not progressed:
+            break
 
     if reference_rows:
         rows, dropped = decontaminate(rows, reference_rows, size=decontam_size)
         report.decontaminated = dropped
 
-    report.duplicate = sum(stats["rejected_duplicate"] for stats in report.per_generator.values())
+    report.shortcut_audit = shortcut_report(rows)
+    report.duplicate = sum(
+        stats["rejected_duplicate"] for stats in report.per_generator.values()
+    )
     report.final_counts = {
         family: sum(1 for row in rows if row["family"] == family)
         for family in sorted({row["family"] for row in rows})
     }
     rows.sort(key=lambda row: row["id"])
     return rows, report
+

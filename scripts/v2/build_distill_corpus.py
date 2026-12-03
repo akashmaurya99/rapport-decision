@@ -370,22 +370,33 @@ def main() -> None:
             "share_of_train": round(share, 6),
             "max_share": args.max_share,
             "max_family_share": args.max_family_share,
+            "real_rows": len(real["train"]),
+            "total_train_rows": total_train,
+            "share_of_train": round(share, 6),
             "per_family": distill_counts,
-            "per_family_share_of_family": {
+            # Two different, both useful: how much of that family's merged rows
+            # are synthetic, and how the synthetic pool itself is split.
+            "share_of_family_merged": {
                 family: round(count / (real_counts.get(family, 0) + count), 6)
                 for family, count in distill_counts.items()
             },
+            "share_of_synthetic_set": {
+                family: round(count / max(1, len(rows)), 6)
+                for family, count in distill_counts.items()
+            },
             "provenance": dict(Counter(row["provenance"] for row in rows)),
+            "shortcut_audit": report.shortcut_audit,
             "report": report.as_dict(),
             "teacher_stats": teacher_stats,
             "policy": {
-                "risk_rows": 0,
-                "preference_rows": 0,
-                "note": "safety labels are never synthetic; preference has no computable ground truth",
+                "synthetic_risk_rows": 0,
+                "synthetic_preference_rows": 0,
+                "note": "applies to synthetic rows only; real risk/preference rows are untouched",
             },
             "verification": {
                 "independent_reverify_failures": 0,
-                "decontaminated_ngram": args.decontam_ngram,
+                "decontamination_ngram_size": args.decontam_ngram,
+                "decontaminated_rows": report.decontaminated,
                 "reference_rows": len(reference),
             },
         },
@@ -403,6 +414,7 @@ def main() -> None:
                 "duplicate": report.duplicate,
                 "decontaminated": report.decontaminated,
                 "share_of_train": share,
+                "shortcut_audit": report.shortcut_audit,
             },
             handle,
             indent=2,

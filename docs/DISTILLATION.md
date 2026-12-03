@@ -56,10 +56,10 @@ an independent parser:
 
 | Family | Rows | What it teaches | Verification |
 |---|---:|---|---|
-| probability | 4,143 | decide whether a claim is supported by provided evidence (sum, divisibility, primality) | recompute the arithmetic from the claim/evidence text |
-| abstention | 4,854 | decide whether the state contains the decisive fact, with topically related hard negatives | parse the city, look up the country, check the decisive sentence |
-| choice | 4,843 | multi-step arithmetic with three computed distractors | recompute the answer; exactly one option may match and it must be gold |
-| scoring | 2,204 | rubric-coverage scoring | recount the required points present and compare to the score |
+| probability | 4,143 | whether a claim is supported by provided evidence: sum comparisons ("greater than / less than / exactly"), divisibility (affirmative and negated), primality ("is prime" / "is composite") | recompute the arithmetic from the claim and evidence text |
+| abstention | 4,854 | whether the state contains the decisive fact: sufficient, non-decisive filler, and **wrong-entity** contexts that name the capital of a *different* city | parse the city, look up its country, check whether the decisive sentence is about *that* city |
+| choice | 4,843 | multi-step arithmetic; distractors are named reasoning slips (forgot a term, wrong sign, dropped a day), at least one far from the answer | recompute the answer; exactly one option may match and it must be gold |
+| scoring | 2,204 | rubric coverage in prose replies that mix affirmative and **negated** mentions | count only affirmative mentions; substring counting gives the wrong score |
 | risk | 0 | — | forbidden |
 | preference | 0 | — | forbidden (no computable ground truth) |
 
@@ -69,6 +69,24 @@ that family's merged training set (cap 20%).
 If a row fails re-verification at build time or after the merge, the build
 **fails** rather than shipping it.
 
+### 4.1 Shortcut audit (why these rows are not token puzzles)
+
+An independent review of the first build found **zero label errors but real
+shortcut defects**: every probability row was solvable by "does the evidence
+contain a ×", every abstention row by "does the string *is the capital of*
+appear", and every scoring row by counting rubric phrases. The generators were
+rebuilt so that **surface form no longer predicts the label**, and each build
+now records the measurement:
+
+| Rule a model could learn instead of the task | Accuracy on this build |
+|---|---|
+| probability: "no × in the evidence => supported" | **0.503** (chance 0.5) |
+| abstention: "any capital sentence => answerable" | **0.747** (fails on wrong-entity rows) |
+| scoring: "count every rubric phrase mentioned" | **1.000 mislabel rate** (negations break it) |
+
+These are stored in `distill.shortcut_audit` in the manifest and asserted in
+`tests/v2/test_distill.py`, so a regression in template design fails CI.
+
 ## 5. Quality bar (all enforced)
 
 - `validate_corpus_row` on every row (option uniqueness, label contract, ranges).
@@ -77,6 +95,8 @@ If a row fails re-verification at build time or after the merge, the build
 - 13-gram decontamination against dev/calib/test/OOD (62,064 reference rows,
   chunked so memory stays bounded). Option *carriers* are excluded from
   shingling, because every probability row legitimately shares them.
+- **Shortcut audit** per build (`distill.shortcut_audit`), plus per-family
+  unique-state counts, so template monotony is visible before training.
 - Per-row provenance: `synthetic`, `provenance`, `verified_by`.
 - Caps: overall share of the merged train set **and** per-family share, both
   checked after generation.
