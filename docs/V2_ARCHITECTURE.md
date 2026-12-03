@@ -387,8 +387,9 @@ All calibration is fitted on `calib`; test and OOD are never used for fitting.
   a deterministic smoke prediction.
 - `scripts/v2/predict.py` is the CLI (single request or JSON batch, grouped by
   family). It returns `reliability` and `warnings`.
-- `src/v2/policy.py` defines supported (`probability`, `abstention`,
-  `preference`) vs experimental (`choice`, `scoring`, `risk`) heads.
+- `src/v2/policy.py` defines supported (`abstention`, `preference`) vs
+  experimental (`probability`, `choice`, `scoring`, `risk`) heads. Probability is
+  withheld because the v2.1 head learned the corpus's inverted label mapping.
 - CI (`.github/workflows/ci.yml`) runs the test suite and the CLI policy check
   on Python 3.11/3.12.
 
@@ -406,9 +407,10 @@ All calibration is fitted on `calib`; test and OOD are never used for fitting.
 | Enterprise-ready choice/scoring/risk | **FAIL** (still weak) |
 | >90% overall accuracy | **NOT ACHIEVED** |
 
-Supported scope: probability 0.829, abstention 0.738, preference 0.644
-(review-only). Experimental: choice 0.329, scoring pairwise 0.536, risk AUROC
-0.696 / macro-F1 0.161.
+Supported scope: abstention 0.738, preference 0.644 (review-only). Probability is
+withheld: the v2.1 head learned the corpus's inverted label mapping, so its 0.829
+measured the defect. Experimental: choice 0.329, scoring pairwise 0.536, risk
+AUROC 0.696 / macro-F1 0.161.
 
 ---
 

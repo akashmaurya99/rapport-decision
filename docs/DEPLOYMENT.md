@@ -159,7 +159,9 @@ Verify before loading in production.
 
 ## Supported scope
 
-Only `probability`, `abstention`, and `preference` are `supported` in v2.1
-(preference is review-only).
+Only `abstention` and `preference` are `supported` (preference is review-only).
+`probability` is **withheld**: the v2.1 head learned the inverted label mapping
+of the corpus (see `MODEL_CARD.md`), so its 0.829 "accuracy" is agreement with
+the defect.
 `choice`, `scoring`, and `risk` are `experimental`. That is a deliberate,
 evidence-based gate, not a missing feature.

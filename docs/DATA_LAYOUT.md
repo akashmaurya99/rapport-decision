@@ -38,8 +38,20 @@ rapport_corpus_1b/
   the decision slots and the block-0 header in distribution.
 - Mix: FineWeb 28.5%, peS2o 15%, OpenWebText 12%, Wikipedia 11%, PG19 10%,
   arXiv 6%, Gutenberg 6%, OpenWebMath 6%, S2ORC 4%, domain 1.5%.
-- Honest limits: exact + prefix dedup only (no MinHash), no 13-gram benchmark
+- Honest limits: exact + prefix dedup only, no 13-gram benchmark
   decontamination, academic mirrors overlap. Train one epoch.
+- The near-duplicate tool now exists and is tested; run it on the shards before
+  the final run (it reads the corpus, so it needs the Drive copy local):
+
+  ```bash
+  python -m scripts.v2.near_dup --tokens-dir /data/rapport_corpus_1b \
+    --tokenizer /data/rapport_corpus_1b/input/tokenizer --limit 200000 \
+    --out /data/rapport_corpus_1b/near_dup_report.json
+  ```
+
+  `--limit 200000` samples 200k documents (a few minutes on CPU); `--limit 0`
+  scans all 872,650. Record the rate in the run notes: if it is high, rebuild
+  the shards rather than hoping it does not matter.
 
 ## SFT corpus layout (`data/v3`)
 

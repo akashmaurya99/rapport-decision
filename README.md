@@ -22,7 +22,7 @@ Current release: **v2.1** · 49,637,382 parameters · 65 tests · Python 3.11/3.
 
 | Family | Metric | v2.1 | Chance | Status |
 |---|---|---|---|---|
-| probability | accuracy / ECE | **0.829 / 0.013** | 0.50 | **supported** |
+| probability | accuracy / ECE | **invalid** (inverted labels) | 0.50 | **withheld** |
 | abstention | accuracy / ECE | **0.738 / 0.013** | 0.50 | **supported** |
 | preference | accuracy / ECE | **0.644 / 0.018** | 0.50 | **supported (review-only)** |
 | choice | accuracy / chance-corrected | 0.329 / 0.105 | 0.25 | experimental |
@@ -255,7 +255,7 @@ the bundle's `SHA256SUMS` and refuses a tampered bundle.
 
 | Family | Status | Meaning |
 |---|---|---|
-| probability | supported | use with human review; 28% auto coverage at 5% error |
+| probability | **withheld** | v2.1 learned an inverted label mapping; do not use until the v3 retrain |
 | abstention | supported | 45% auto coverage at 5% error |
 | preference | supported (review-only) | ranking signal; 0.1% auto coverage |
 | choice / scoring / risk | experimental | never automate; see warnings |

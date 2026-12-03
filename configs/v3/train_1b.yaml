@@ -83,6 +83,8 @@ smoke_test:
     - "corpus copies to local NVMe and manifest verifies (21 shards, 1.000B tokens)"
     - "1 step at 512, 1024 and 2048 each without OOM; peak VRAM <= 21 GB"
     - "dev loss is identical across two evals at the same step (fixed dev docs)"
+    - "run scripts.v2.near_dup over the 1B shards and record the duplicate rate"
+    - "run scripts.v2.decontaminate if any public benchmark will be reported"
     - "a layout-mix batch contains [DEC] and block 0"
     - "throughput >= 80k tok/s @512 and >= 55k tok/s @2048 with --compile"
     - "loss starts near ln(16384)=9.70 and falls for 50 steps"

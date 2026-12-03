@@ -97,8 +97,9 @@ shift.
 
 **v2.1 is a materially better model, but the supported scope is unchanged.**
 
-- **Supported (decision support):** probability (0.829), abstention (0.738),
-  preference (0.644, review-only).
+- **Supported (decision support):** abstention (0.738), preference (0.644,
+  review-only). Probability is **withheld**: its 0.829 measured agreement with
+  the inverted label mapping, not accuracy.
 - **Experimental:** choice (0.329), scoring (pairwise 0.536), risk (AUROC 0.696,
   macro-F1 0.161). Do not automate.
 - **>90% overall: not achieved.** A 49.6M model trained from scratch on ~41M

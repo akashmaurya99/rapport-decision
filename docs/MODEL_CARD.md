@@ -53,7 +53,7 @@ classifier.
 
 | Family | Status | Test metric | Auto-decision coverage @5% error | Use |
 |---|---|---|---|---|
-| probability | **supported** | accuracy 0.829, ECE 0.013 | **28.0%** | human-in-the-loop verification |
+| probability | **withheld** | invalid (inverted labels) | — | do not use until the v3 retrain |
 | abstention | **supported** | accuracy 0.738, ECE 0.013 | **44.8%** | answerability routing |
 | preference | **supported (review-only)** | accuracy 0.644, ECE 0.018 | 0.07% | ranking for human review |
 | choice | experimental | accuracy 0.329 (chance 0.25) | 0% | do not automate |

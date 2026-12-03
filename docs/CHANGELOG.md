@@ -135,7 +135,7 @@
 **Model / training**
 - Fine-tune on the full 144,397-row train split, 1 epoch, context 576.
 - Family weighting: choice ×2.0, scoring ×1.5, risk ×1.5.
-- Test accuracy improved: probability 0.804 → **0.829**, abstention 0.725 →
+- Test accuracy improved: probability 0.804 → **0.829** *(later found invalid: the labels were inverted; see the correction above)*, abstention 0.725 →
   **0.738**, preference 0.607 → **0.644**, choice 0.280 → **0.329**, scoring
   pairwise 0.481 → **0.536**, risk AUROC 0.576 → **0.696**.
 
