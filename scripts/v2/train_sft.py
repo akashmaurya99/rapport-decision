@@ -69,6 +69,37 @@ def _to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
     return moved
 
 
+def _stream_fingerprint(
+    args: argparse.Namespace,
+    steps_per_epoch: int,
+    train_by_family: dict[str, list[dict[str, Any]]],
+    config: V2Config,
+) -> str:
+    """Identify the exact batch stream a checkpoint was trained on.
+
+    Resume replays the stream by micro-batch index. If ``--batch``, ``--accum``,
+    ``--epochs``, the family weights, the seed or the row counts change, the
+    replay is a different stream while ``step`` stays put: that silently trains
+    on the wrong subset with a shifted LR schedule. The fingerprint makes that
+    an error instead of a surprise.
+    """
+    import hashlib
+    import json
+
+    payload = {
+        "batch": args.batch,
+        "accum": args.accum,
+        "epochs": args.epochs,
+        "seed": args.seed,
+        "weights": args.family_weights,
+        "steps_per_epoch": steps_per_epoch,
+        "rows": {family: len(rows) for family, rows in sorted(train_by_family.items())},
+        "max_len": config.max_len,
+        "max_len_override": args.max_len,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def _atomic_save(payload: dict[str, Any], path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
@@ -274,7 +305,8 @@ def main() -> None:
     batcher = FamilyBatcher(train_by_family, args.batch, seed=args.seed, weights=weights)
     steps_per_epoch = batcher.steps_per_epoch()
     total_steps = max(1, steps_per_epoch * args.epochs // args.accum)
-    print(f"[sft] steps/epoch={steps_per_epoch} total={total_steps}")
+    fingerprint = _stream_fingerprint(args, steps_per_epoch, train_by_family, config)
+    print(f"[sft] steps/epoch={steps_per_epoch} total={total_steps} stream={fingerprint}")
 
     out_dir = args.out
     os.makedirs(out_dir, exist_ok=True)
@@ -292,6 +324,18 @@ def main() -> None:
         optimizer.load_state_dict(payload["optimizer"])
         if scaler is not None and payload.get("scaler"):
             scaler.load_state_dict(payload["scaler"])
+        stored = payload.get("stream_fingerprint")
+        if stored and stored != fingerprint:
+            raise SystemExit(
+                "checkpoint was trained on a different batch stream "
+                f"({stored} != {fingerprint}); changing --batch/--accum/--epochs/"
+                "--family-weights/--seed or the corpus makes resume replay the wrong "
+                "rows. Start a fresh run instead."
+            )
+        if payload.get("torch_rng") is not None:
+            torch.set_rng_state(payload["torch_rng"])
+        if payload.get("cuda_rng") and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(payload["cuda_rng"])
         global_step = int(payload.get("step", 0))
         micro_total = int(payload.get("micro_total", global_step * args.accum))
         best_score = float(payload.get("best_score", -1.0))
@@ -311,6 +355,11 @@ def main() -> None:
                 "tokenizer": args.tokenizer,
                 "step": global_step,
                 "micro_total": micro_total,
+                "stream_fingerprint": fingerprint,
+                "torch_rng": torch.get_rng_state(),
+                "cuda_rng": (
+                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                ),
                 "best_score": best_score,
                 "bad_evals": bad_evals,
             },
@@ -327,7 +376,9 @@ def main() -> None:
     if global_step > 0:
         # Exact resume: consume the micro-batches already applied. The family
         # order is seeded, so this replays the same stream without retraining.
-        stream = islice(stream, global_step * args.accum, None)
+        # ``micro_total`` is the number of micro-batches already applied, which
+        # is not always ``global_step * accum`` after a partial flush.
+        stream = islice(stream, micro_total, None)
 
     model.train()
     started = time.time()
@@ -340,7 +391,8 @@ def main() -> None:
             stop = True
             break
         family = item["family"]
-        batch = _to_device(collate(item["rows"], tokenizer, item["max_len"]), device)
+        budget = args.max_len or item["max_len"]
+        batch = _to_device(collate(item["rows"], tokenizer, budget), device)
         if micro_total % args.accum == 0:
             optimizer.zero_grad(set_to_none=True)
         lr_scale = cosine_lr(global_step, total_steps, 1.0, args.warmup)

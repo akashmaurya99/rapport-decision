@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 from src.v2.tokens_corpus import TokenCorpus
 
 
-def make_corpus(root, docs, *, finished=True):
+def make_corpus(root, docs, *, finished=True, digests=False):
     """Write a one-shard corpus with ``docs`` (lists of token ids)."""
     shard_dir = root / "shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
@@ -16,18 +17,21 @@ def make_corpus(root, docs, *, finished=True):
     ends = np.cumsum([len(doc) for doc in docs]).astype(np.int64)
     np.save(shard_dir / "docs_00000.npy", ends)
     stream.tofile(shard_dir / "tokens_00000.bin")
+    entry = {
+        "file": "tokens_00000.bin",
+        "offsets": "docs_00000.npy",
+        "tokens": int(stream.size),
+        "docs": len(docs),
+    }
+    if digests:
+        entry["sha256"] = hashlib.sha256(
+            (shard_dir / "tokens_00000.bin").read_bytes()
+        ).hexdigest()
     manifest = {
         "finished": finished,
         "tokens": int(stream.size),
         "docs": len(docs),
-        "shards": [
-            {
-                "file": "tokens_00000.bin",
-                "offsets": "docs_00000.npy",
-                "tokens": int(stream.size),
-                "docs": len(docs),
-            }
-        ],
+        "shards": [entry],
     }
     (root / "manifest.json").write_text(json.dumps(manifest))
     return stream
@@ -67,28 +71,64 @@ def test_windows_are_addressable_across_shards(tmp_path):
     assert seen == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
 
-def test_split_is_a_pure_function_of_the_window_id(tmp_path):
+def test_document_split_is_pure_and_near_the_requested_rate(tmp_path):
     make_corpus(tmp_path, [[1, 2]] * 4000)
     corpus = TokenCorpus(tmp_path, dev_permille=100)
-    windows = corpus.window_count(2)
-    train = [w for w in range(windows) if corpus.split_of(w) == "train"]
-    dev = [w for w in range(windows) if corpus.split_of(w) == "dev"]
-    assert train and dev
-    assert len(dev) / windows == pytest.approx(0.1, abs=0.03)
-    assert set(train).isdisjoint(dev)
-    # A fresh instance must agree: the split cannot depend on sampling order.
-    assert corpus.split_of(7) == TokenCorpus(tmp_path, dev_permille=100).split_of(7)
+    dev = [doc for doc in range(corpus.num_docs) if corpus.split_of_doc(doc) == "dev"]
+    assert dev
+    assert len(dev) / corpus.num_docs == pytest.approx(0.1, abs=0.03)
+    fresh = TokenCorpus(tmp_path, dev_permille=100)
+    assert [corpus.split_of_doc(doc) for doc in range(200)] == [
+        fresh.split_of_doc(doc) for doc in range(200)
+    ]
+    assert corpus.stats()["dev_docs"] == len(dev)
 
 
-def test_sample_window_ids_respects_the_split(tmp_path):
-    make_corpus(tmp_path, [[1, 2]] * 2000)
-    corpus = TokenCorpus(tmp_path, dev_permille=100)
-    rng = np.random.default_rng(0)
-    train_ids = corpus.sample_window_ids(2, 64, rng, split="train")
-    dev_ids = corpus.sample_window_ids(2, 64, rng, split="dev")
-    assert train_ids.shape == (64,)
-    assert all(corpus.split_of(int(w)) == "train" for w in train_ids)
-    assert all(corpus.split_of(int(w)) == "dev" for w in dev_ids)
+def test_train_windows_never_touch_a_dev_document(tmp_path):
+    docs = [[value] * 4 for value in range(1, 1201)]
+    make_corpus(tmp_path, docs)
+    corpus = TokenCorpus(tmp_path, dev_permille=200)
+    dev_docs = {doc for doc in range(corpus.num_docs) if corpus.split_of_doc(doc) == "dev"}
+    assert dev_docs
+    ends = np.cumsum([len(doc) for doc in docs])
+    covered: set[int] = set()
+    for seq in (4, 6, 8):
+        for window_id in range(corpus.window_count(seq)):
+            if not corpus.is_train_window(window_id, seq):
+                continue
+            shard, start, stop = corpus.window_docs(window_id, seq)
+            first = int(np.searchsorted(ends, start, side="right"))
+            last = int(np.searchsorted(ends, stop - 1, side="right"))
+            covered.update(range(first, last + 1))
+    # This is the property that makes dev loss honest across sequence lengths.
+    assert covered.isdisjoint(dev_docs)
+
+
+def test_dev_documents_are_fixed_held_out_and_batch_padded(tmp_path):
+    docs = [[value] * 5 for value in range(1, 4001)]
+    make_corpus(tmp_path, docs)
+    corpus = TokenCorpus(tmp_path, dev_permille=200)
+    first = corpus.dev_documents(32, np.random.default_rng(0))
+    second = corpus.dev_documents(32, np.random.default_rng(0))
+    assert first.tolist() == second.tolist()
+    assert first.size == 32 and np.all(np.diff(first) > 0)
+    assert all(corpus.split_of_doc(int(doc)) == "dev" for doc in first)
+
+    batch = corpus.batch_documents(first, 8)
+    assert batch["input_ids"].shape == (32, 8)
+    # A 5-token document is padded to 8 and isolated as block 1.
+    assert batch["attention_mask"][0].tolist() == [1, 1, 1, 1, 1, 0, 0, 0]
+    assert set(batch["block_ids"][0].tolist()) <= {0, 1}
+
+
+def test_long_dev_document_keeps_head_and_tail(tmp_path):
+    tokens = list(range(1, 51))
+    make_corpus(tmp_path, [tokens])
+    corpus = TokenCorpus(tmp_path, dev_permille=500)
+    batch = corpus.batch_documents(np.asarray([0]), 10)
+    kept = batch["input_ids"][0].tolist()
+    assert kept[0] == 1 and kept[-1] == 50
+    assert len(kept) == 10
 
 
 def test_verify_rejects_offsets_that_do_not_match_the_shard(tmp_path):
@@ -108,3 +148,14 @@ def test_unfinished_manifest_is_usable_but_flagged(tmp_path, capsys):
     corpus = TokenCorpus(tmp_path)
     assert corpus.manifest["finished"] is False
     assert "finished != true" in capsys.readouterr().out
+
+
+def test_optional_digest_check_catches_a_corrupted_shard(tmp_path):
+    make_corpus(tmp_path, [[1, 2], [3, 4]], digests=True)
+    TokenCorpus(tmp_path, check_sha256=True)  # intact
+    path = tmp_path / "shards" / "tokens_00000.bin"
+    data = bytearray(path.read_bytes())
+    data[0] = (data[0] + 1) % 256
+    path.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="sha256"):
+        TokenCorpus(tmp_path, check_sha256=True)

@@ -137,7 +137,7 @@ class RowBatchSource:
         offsets = np.zeros(len(lengths), dtype=np.int64)
         np.cumsum(lengths[:-1], out=offsets[1:])
         order = np.random.default_rng(seed).permutation(len(lengths))
-        dev_count = max(64, int(dev_fraction * len(lengths)))
+        dev_count = min(max(64, int(dev_fraction * len(lengths))), max(1, len(lengths) - 1))
         self._dev = torch.from_numpy(order[:dev_count].astype(np.int64))
         self._train = torch.from_numpy(order[dev_count:].astype(np.int64))
         self._flat = (flat_ids, flat_pos, flat_block, offsets, lengths)
@@ -165,9 +165,72 @@ class RowBatchSource:
         flat_ids, flat_pos, flat_block, offsets, lengths = self._flat
         return _batch(index, flat_ids, flat_pos, flat_block, offsets, lengths, seq)
 
+    def dev_batch(self, index: int, batch: int, seq: int) -> dict[str, torch.Tensor]:
+        """Deterministic dev batch: the same documents every evaluation."""
+        offset = torch.arange(index * batch, index * batch + batch) % len(self._dev)
+        flat_ids, flat_pos, flat_block, offsets, lengths = self._flat
+        return _batch(self._dev[offset], flat_ids, flat_pos, flat_block, offsets, lengths, seq)
+
+
+class LazyRowSource:
+    """Encodes SFT-layout rows on the fly for a small share of micro-batches.
+
+    The raw token stream contains no `[CLS]`, `[GOAL]`, `[STATE]`, `[OPT]`,
+    `[DEC]` or `<task:*>` tokens and never exercises the model's block-0 header,
+    so without this mix the decision slots would start SFT from a random
+    embedding and the header attention pattern would be unseen. Encoding is done
+    per batch (a few milliseconds) instead of materialising the whole corpus.
+    """
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        tokenizer: V2Tokenizer,
+        seed: int,
+        dev_fraction: float = 0.02,
+    ) -> None:
+        by_family: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_family.setdefault(row["family"], []).append(row)
+        self._families = sorted(by_family)
+        self._by_family = by_family
+        self._tokenizer = tokenizer
+        self._dev: dict[str, list[dict[str, Any]]] = {}
+        self._train: dict[str, list[dict[str, Any]]] = {}
+        rng = np.random.default_rng(seed)
+        for family, members in by_family.items():
+            order = rng.permutation(len(members))
+            dev_count = max(1, int(dev_fraction * len(members)))
+            self._dev[family] = [members[i] for i in order[:dev_count]]
+            self._train[family] = [members[i] for i in order[dev_count:]] or self._dev[family]
+        self.dev_seq = 0
+        self.stats = {"source": "layout-rows", "rows": len(rows), "families": self._families}
+
+    def sample(
+        self,
+        batch: int,
+        seq: int,
+        generator: torch.Generator,
+        split: str = "train",
+    ) -> dict[str, torch.Tensor]:
+        from src.v2.data import collate
+
+        pool = self._dev if split == "dev" else self._train
+        family = self._families[int(torch.randint(0, len(self._families), (1,), generator=generator))]
+        rows = pool[family]
+        index = torch.randint(0, len(rows), (batch,), generator=generator).tolist()
+        collated = collate([rows[i] for i in index], self._tokenizer, max_len=seq)
+        return {
+            key: collated[key]
+            for key in ("input_ids", "attention_mask", "position_ids", "block_ids")
+        }
+
+    def dev_batch(self, index: int, batch: int, seq: int) -> dict[str, torch.Tensor]:
+        raise NotImplementedError("layout source does not provide dev batches")
+
 
 class ShardBatchSource:
-    """Samples packed windows from a sharded token stream."""
+    """Packed training windows and whole-document dev batches."""
 
     def __init__(
         self,
@@ -176,32 +239,40 @@ class ShardBatchSource:
         dev_permille: int = 15,
         seed: int = 13,
         dev_seq: int = 2048,
+        dev_docs: int = 768,
+        check_sha256: bool = False,
     ) -> None:
         from src.v2.tokens_corpus import TokenCorpus
 
-        self.corpus = TokenCorpus(tokens_dir, dev_permille=dev_permille)
-        # Dev loss is always measured at one fixed length so the curve is
-        # comparable across a run whose training lengths change.
+        self.corpus = TokenCorpus(
+            tokens_dir, dev_permille=dev_permille, check_sha256=check_sha256
+        )
         self.dev_seq = int(dev_seq)
-        self.stats = {"source": "shards", **self.corpus.stats(), "dev_seq": self.dev_seq}
+        # One fixed dev list: a re-sampled dev set every eval makes the curve
+        # non-comparable and consumes the training generator.
+        self._dev_ids = self.corpus.dev_documents(dev_docs, np.random.default_rng(seed))
+        self.stats = {
+            "source": "shards",
+            **self.corpus.stats(),
+            "dev_docs_sampled": int(len(self._dev_ids)),
+        }
 
-    def _ids(
-        self, seq: int, split: str, count: int, generator: torch.Generator
-    ) -> np.ndarray:
-        """Deterministic window ids: drawn from the torch generator on CPU."""
+    def _train_ids(self, seq: int, count: int, generator: torch.Generator) -> np.ndarray:
         total = self.corpus.window_count(seq)
-        need = count
+        if total < 1:
+            raise RuntimeError("corpus has no windows")
         picked: list[int] = []
-        for _ in range(8):
-            drawn = torch.randint(0, total, (max(need * 2, count),), generator=generator).tolist()
-            picked.extend(w for w in drawn if self.corpus.split_of(w) == split)
-            if len(picked) >= count:
-                break
-            need = count - len(picked)
+        drawn = 0
+        cap = count * 500 + 2000
+        while len(picked) < count and drawn < cap:
+            take = max(64, (count - len(picked)) * 2)
+            ids = torch.randint(0, total, (take,), generator=generator).tolist()
+            drawn += take
+            picked.extend(w for w in ids if self.corpus.is_train_window(w, seq))
         if len(picked) < count:
             raise RuntimeError(
-                f"could not draw {count} {split} windows; corpus is too small for "
-                f"dev_permille={self.corpus.dev_permille}"
+                f"could not draw {count} train windows from {total} (dev_permille="
+                f"{self.corpus.dev_permille}); lower --dev-permille"
             )
         return np.asarray(picked[:count], dtype=np.int64)
 
@@ -212,19 +283,25 @@ class ShardBatchSource:
         generator: torch.Generator,
         split: str = "train",
     ) -> dict[str, torch.Tensor]:
-        window_ids = self._ids(seq, split, batch, generator)
-        arrays = self.corpus.batch(window_ids, seq)
-        batch_out = {
-            "input_ids": torch.from_numpy(arrays["input_ids"]),
-            "attention_mask": torch.from_numpy(arrays["attention_mask"]),
-            "block_ids": torch.from_numpy(arrays["block_ids"]),
-        }
-        # Absolute positions inside the window. Documents are isolated by
-        # block_ids, so relative positions are the correct choice.
-        batch_out["position_ids"] = (
+        if split != "train":
+            raise ValueError("use dev_batch for dev loss")
+        arrays = self.corpus.batch(self._train_ids(seq, batch, generator), seq)
+        out = {key: torch.from_numpy(value) for key, value in arrays.items()}
+        out["position_ids"] = (
             torch.arange(seq, dtype=torch.long).unsqueeze(0).expand(batch, seq).contiguous()
         )
-        return batch_out
+        return out
+
+    def dev_batch(self, index: int, batch: int, seq: int) -> dict[str, torch.Tensor]:
+        start = (index * batch) % len(self._dev_ids)
+        rolled = np.roll(self._dev_ids, -start)
+        ids = np.resize(rolled, batch)
+        arrays = self.corpus.batch_documents(ids, seq)
+        out = {key: torch.from_numpy(value) for key, value in arrays.items()}
+        out["position_ids"] = (
+            torch.arange(seq, dtype=torch.long).unsqueeze(0).expand(batch, seq).contiguous()
+        )
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +449,32 @@ def main() -> None:
     parser.add_argument("--compile", action="store_true", help="torch.compile the model")
     parser.add_argument("--no-fused", action="store_true", help="disable fused AdamW")
     parser.add_argument("--dev-permille", type=int, default=15)
+    parser.add_argument(
+        "--dev-docs", type=int, default=768, help="held-out documents used for dev loss"
+    )
+    parser.add_argument(
+        "--layout-data",
+        default="",
+        help="SFT corpus (train.parquet) mixed in at --layout-frac to keep [DEC] "
+        "and the block-0 header in distribution",
+    )
+    parser.add_argument("--layout-frac", type=float, default=0.0)
+    parser.add_argument(
+        "--layout-rows",
+        type=int,
+        default=20000,
+        help="cap on SFT rows held in memory for the layout mix",
+    )
+    parser.add_argument(
+        "--verify-checksums",
+        action="store_true",
+        help="verify every shard against the manifest sha256 at startup",
+    )
+    parser.add_argument(
+        "--allow-schedule-change",
+        action="store_true",
+        help="permit resuming with a different --steps/--tokens-target (LR curve shifts)",
+    )
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--resume", default="")
     args = parser.parse_args()
@@ -385,14 +488,29 @@ def main() -> None:
     tokenizer = V2Tokenizer.load(args.tokenizer)
     seq_plan = parse_seq_plan(args.seq_plan, args.seq)
     max_seq = max(seq for seq, _ in seq_plan)
-    avg_seq = sum(seq * weight for seq, weight in seq_plan)
+    plan_mean = sum(seq * weight for seq, weight in seq_plan)
+    # The tail is pinned to max_seq, so the tokens actually seen per micro-batch
+    # are higher than the plan's weighted mean. Using the plan mean alone would
+    # overshoot a --tokens-target by ~16% at 512/1024/2048 with a 25% tail.
+    avg_seq = plan_mean
+    if len(seq_plan) > 1 and args.long_context_frac > 0:
+        avg_seq = (1.0 - args.long_context_frac) * plan_mean + (
+            args.long_context_frac * max_seq
+        )
+
+    if not 0.0 <= args.long_context_frac <= 1.0:
+        raise SystemExit("--long-context-frac must be in [0, 1]")
+    if not 0.0 <= args.layout_frac < 1.0:
+        raise SystemExit("--layout-frac must be in [0, 1)")
 
     if args.tokens_dir:
-        source: RowBatchSource | ShardBatchSource = ShardBatchSource(
+        source: RowBatchSource | ShardBatchSource | LazyRowSource = ShardBatchSource(
             args.tokens_dir,
             dev_permille=args.dev_permille,
             seed=args.seed,
             dev_seq=max_seq,
+            dev_docs=args.dev_docs,
+            check_sha256=args.verify_checksums,
         )
     else:
         rows = read_rows(args.data)
@@ -401,7 +519,22 @@ def main() -> None:
         source = RowBatchSource(rows, tokenizer, args.seq, args.seed)
         seq_plan = [(args.seq, 1.0)]
         max_seq = avg_seq = args.seq
-    print(f"[pretrain] device={device} seq_plan={[(s, round(w, 3)) for s, w in seq_plan]}")
+    layout_source: LazyRowSource | None = None
+    if args.layout_data and args.layout_frac > 0:
+        layout_rows = read_rows(args.layout_data)
+        if not layout_rows:
+            raise SystemExit(f"no rows at {args.layout_data}")
+        if len(layout_rows) > args.layout_rows > 0:
+            pick = np.random.default_rng(args.seed).choice(
+                len(layout_rows), size=args.layout_rows, replace=False
+            )
+            layout_rows = [layout_rows[int(index)] for index in sorted(pick)]
+        layout_source = LazyRowSource(layout_rows, tokenizer, args.seed)
+        print(f"[pretrain] layout mix={args.layout_frac:.1%} {layout_source.stats}")
+    print(
+        f"[pretrain] device={device} seq_plan={[(s, round(w, 3)) for s, w in seq_plan]} "
+        f"mean_seq={avg_seq:.0f}"
+    )
     print(f"[pretrain] source={source.stats}")
 
     tokens_per_step = args.batch * args.accum * avg_seq
@@ -468,6 +601,13 @@ def main() -> None:
             and torch.backends.mps.is_available()
         ):
             torch.mps.set_rng_state(payload["mps_rng"])
+        stored_steps = payload.get("total_steps")
+        if stored_steps and int(stored_steps) != steps and not args.allow_schedule_change:
+            raise SystemExit(
+                f"checkpoint was written for {stored_steps} steps, this run has {steps}. "
+                "The LR curve is a function of the total, so the replay would not match. "
+                "Pass the same --steps/--tokens-target, or --allow-schedule-change."
+            )
         start_step = int(payload.get("step", 0))
         # New checkpoints store both ``step`` (optimizer steps) and ``micro``.
         # v2.0/v2.1 checkpoints predate ``micro`` and stored the micro-batch
@@ -487,11 +627,11 @@ def main() -> None:
         head.eval()
         losses: list[float] = []
         with torch.no_grad():
-            for _ in range(batches):
+            for index in range(batches):
                 batch = {
                     key: value.to(device)
-                    for key, value in source.sample(
-                        args.batch, source.dev_seq, generator, split="dev"
+                    for key, value in source.dev_batch(
+                        index, args.batch, source.dev_seq
                     ).items()
                 }
                 masked, labels = mlm_mask(
@@ -543,6 +683,8 @@ def main() -> None:
                 "config": config.to_dict(),
                 "tokenizer": args.tokenizer,
                 "step": opt_step,
+                "total_steps": steps,
+                "tokens_target": args.tokens_target,
                 # ``micro`` is the loop cursor that has *already* been consumed;
                 # the next unconsumed micro-batch is ``micro + 1``. Storing the
                 # consumed index would replay one batch on resume.
@@ -569,9 +711,15 @@ def main() -> None:
         else:
             pick = int(torch.multinomial(seq_weights, 1, generator=generator))
             seq = seq_plan[pick][0]
+        use_layout = layout_source is not None and bool(
+            torch.rand(1, generator=generator).item() < args.layout_frac
+        )
+        batch_source = layout_source if use_layout else source
         batch = {
             key: value.to(device)
-            for key, value in source.sample(args.batch, seq, generator, split="train").items()
+            for key, value in batch_source.sample(
+                args.batch, seq, generator, split="train"
+            ).items()
         }
         masked, labels = mlm_mask(
             batch["input_ids"], tokenizer.pad_id, mask_id, config.vocab_size,
@@ -584,8 +732,11 @@ def main() -> None:
             flat_labels = labels.reshape(-1)
             keep = flat_labels != -100
             logits = head(hidden.reshape(-1, config.d_model)[keep])
-            loss = F.cross_entropy(logits.float(), flat_labels[keep])
-            loss = loss / args.accum
+            ce = F.cross_entropy(logits.float(), flat_labels[keep])
+            # Token-weighted accumulation: a 512-token micro-batch must not carry
+            # the same weight as a 2048-token one. seq/avg_seq restores the
+            # per-token mean across the accumulation window.
+            loss = ce * (seq / (avg_seq * args.accum))
         if scaler is not None:
             scaler.scale(loss).backward()
         else:
@@ -631,8 +782,11 @@ def main() -> None:
                     best_dev = dev
                     save(args.out.replace(".pt", "-best.pt"), global_step, dev)
 
-    save(args.out, steps)
-    print(f"[pretrain] done -> {args.out}")
+    if start_micro < total_micro:
+        save(args.out, steps)
+        print(f"[pretrain] done -> {args.out}")
+    else:
+        print("[pretrain] nothing to run; checkpoint left untouched")
 
 
 if __name__ == "__main__":

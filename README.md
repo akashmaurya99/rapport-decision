@@ -178,6 +178,42 @@ train the long-context bucket instead of merely visiting it. See
 13-gram benchmark decontamination, and the academic mirrors overlap. Train one
 epoch, and do not call benchmark numbers contamination-free.
 
+### Distillation data: 10% in SFT, 0% in pretraining
+
+Synthetic tokens are added where they can be verified and where they change
+behaviour, not where they dilute the language corpus:
+
+| Stage | Synthetic share |
+|---|---|
+| MLM pretraining (1B tokens) | **0%** (policy allows 0–5%, verified only) |
+| SFT (`data/v3`, 160,441 rows) | **10%** — 16,044 re-verified rows |
+| dev / calib / test / OOD | **0%**, enforced at build time |
+| risk / safety labels | **0%**, enforced at build time |
+| tokenizer training | **0%** |
+
+```bash
+# real corpus + repaired probability labels + capped, verified distillation rows
+python -m scripts.v2.build_distill_corpus --real-dir data/v2 --out data/v3 --max-share 0.10
+
+# inventory + consistency gate (non-zero exit means do not spend GPU time)
+python -m scripts.v2.data_status --sft-dir data/v3
+```
+
+Every synthetic row carries `synthetic`, `provenance` and `verified_by`, is
+re-verified by an independent parser, deduplicated, and 13-gram decontaminated
+against all evaluation splits. The rows are programmatic and verified
+(arithmetic evidence checking, evidence-sufficiency, rubric coverage); a
+`--teacher-jsonl` path ingests genuine teacher decisions. The full policy, the
+reasoning behind the percentages and the gate are in
+[`docs/DISTILLATION.md`](docs/DISTILLATION.md). Data inventory and Drive paths: [`docs/DATA_LAYOUT.md`](docs/DATA_LAYOUT.md).
+
+> **Known defect in v2.1:** the v2 corpus builder inverted the probability
+> labels (`SUPPORTS` pointed at "contradicted"). The v2.1 probability metrics
+> measure agreement with that inversion and **must not be quoted**. `data/v3`
+> repairs all 34,216 probability rows (`gold = 1 - gold`, recorded per row), so
+> the v3 run is the first correct measurement. See
+> [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
+
 ---
 
 ## Inference API

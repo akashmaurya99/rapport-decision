@@ -1,6 +1,66 @@
 # Changelog
 
-## Unreleased — corpus v3 (1B) and the 4090 recipe
+## Unreleased — distillation data, label repair, review fixes
+
+**P0 data defect fixed**
+- `probability` labels were **inverted**: `SUPPORTS` was mapped to
+  `PROBABILITY_OPTIONS[1]` ("contradicted"). Fixed in
+  `scripts/v2/build_corpus.py`; all 34,216 existing probability rows are repaired
+  in `data/v3` with `gold = 1 - gold`, recorded per row and in the manifest.
+  The v2.1 probability metrics are invalid and are now flagged in the model card
+  and final report.
+
+**Distillation (SFT only, 0% in pretraining)**
+- `src/v2/distill.py`: verified programmatic generators for probability
+  (evidence-grounded sum/divisibility/primality), abstention (decisive-fact
+  presence with hard negatives), choice (multi-step arithmetic with computed
+  distractors) and scoring (rubric coverage). `risk` and `preference` are
+  forbidden: safety labels stay human and preference has no computable truth.
+- Every row is re-verified by an independent parser, deduplicated, and
+  13-gram decontaminated against dev/calib/test/OOD. Carriers are excluded from
+  shingling (they are shared by design, not contamination).
+- `build_distill_corpus.py`: caps overall and per-family share, writes
+  `train.parquet` (real + synthetic, shuffled), keeps evaluation splits real,
+  and records provenance. `data/v3` = 160,441 rows, 16,044 synthetic (10.00%).
+- **Schema bug fixed:** `pyarrow.Table.from_pylist` drops columns missing from
+  the first row, which silently removed `synthetic`/`provenance`. Writer now
+  uses an explicit schema and asserts the read-back count.
+- `--teacher-jsonl` ingests real teacher decisions with agreement filtering;
+  `teacher_probs` are persisted for a future soft-label loss (not used today).
+
+**Pretraining correctness (review findings)**
+- Dev/train leakage across sequence lengths: the split is now on **documents**,
+  a train window must touch only train documents, and dev loss is measured on
+  whole held-out documents from a fixed list (no resampling noise, no
+  consumption of the training generator).
+- P0 crash at the first dev eval: the dev sampler gave up after 8 rounds of
+  2× draws at a 1.5% rate. Replaced with the fixed document list.
+- `[DEC]`/`[CLS]`/`<task:*>` and the block-0 header were never seen in
+  `--tokens-dir` pretraining. `--layout-data`/`--layout-frac` mixes in SFT-layout
+  micro-batches (5% in the v3 recipe).
+- Loss is now token-weighted across the 512/1024/2048 mix instead of a
+  mean-of-means.
+- Checkpoints record the total-step schedule and refuse a resume that would
+  shift the LR curve; a finished checkpoint is no longer rewritten.
+- `--verify-checksums` verifies shard digests at startup; `--long-context-frac`
+  and `--layout-frac` are validated.
+
+**SFT / inference**
+- SFT resume is guarded by a stream fingerprint; `islice` uses `micro_total`
+  (correct after a partial accumulation flush); torch/CUDA RNG is restored.
+- `evaluate.py` accepts `--dtype` so test/calib/OOD are measured in the same
+  precision as training.
+- Bundles persist `max_len_by_family`; `Predictor` prefers it over the code
+  constant. `--max-len` now actually overrides the per-family budget.
+- Tokenizer construction rejects non-contiguous special-token ids (the MLM mask
+  and padding index depend on them).
+
+**Data tooling**
+- `scripts/v2/data_status.py`: inventory + consistency gate (manifest vs
+  parquet, synthetic only in train, no synthetic risk/preference, budgets).
+- `data/README.md`, `docs/DISTILLATION.md`.
+
+## Corpus v3 (1B) and the 4090 recipe
 
 **Data**
 - Corpus v3 built on Colab CPU: **1,000,000,785 tokens**, 872,650 documents,

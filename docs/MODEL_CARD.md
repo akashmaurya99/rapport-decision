@@ -1,5 +1,24 @@
 # RAPPORT v2 — model card
 
+> ## ⚠️ Known defect: v2.1 probability metrics are invalid
+>
+> The v2 corpus builder inverted the probability polarity: a `SUPPORTS` claim
+> was labelled `the claim is contradicted by the evidence` (`semantic = 1`
+> against `PROBABILITY_OPTIONS[0] = "supported"`). The model learned the
+> inversion, so the headline **0.829 probability accuracy measures agreement
+> with the inverted label**, not correctness on the task. Do not quote it, and
+> do not ship the v2.1 probability head.
+>
+> Fixed in `scripts/v2/build_corpus.py` and repaired for all 34,216 rows in
+> `data/v3` (`gold = 1 - gold`, recorded per row as `label_fix`). The v3 run is
+> the first correct measurement. Abstention is unaffected (its mapping was
+> consistent: index 1 = "does not contain enough information").
+>
+> Evidence: 72% of probability gold options pointed at "contradicted", and
+> unambiguous true claims ("A Nightmare on Elm Street is a motion picture")
+> were labelled contradicted. The shipped head agrees with the inverted labels
+> 86.7% of the time.
+
 ## Model details
 
 | Field | Value |

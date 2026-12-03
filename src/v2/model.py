@@ -108,7 +108,11 @@ class Attention(nn.Module):
 
         if position_ids is None:
             position_ids = torch.arange(seq, device=x.device).unsqueeze(0).expand(batch, -1)
-        max_pos = int(position_ids.max().item()) + 1
+        # Logical positions are always < seq (the encoders renumber per row and
+        # padding uses 0), so the window length is the table size. Using
+        # ``position_ids.max().item()`` here forces a device sync and a graph
+        # break inside torch.compile for every layer.
+        max_pos = int(x.shape[1])
         cos_table, sin_table = _rope_tables(max_pos, self.head_dim, x.device)
         cos = cos_table[position_ids].to(q.dtype)
         sin = sin_table[position_ids].to(q.dtype)

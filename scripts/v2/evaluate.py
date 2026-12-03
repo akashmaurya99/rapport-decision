@@ -121,12 +121,21 @@ def main() -> None:
     parser.add_argument("--checkpoint", default="runs/v2/sft/best.pt")
     parser.add_argument("--out", default="runs/v2/report")
     parser.add_argument("--device", default="")
+    parser.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "fp32"])
     args = parser.parse_args()
 
-    from scripts.v2.common import choose_device, group_by_family, read_rows, save_json
+    from scripts.v2.common import (
+        choose_device,
+        group_by_family,
+        read_rows,
+        resolve_amp,
+        save_json,
+    )
     from scripts.v2.train_sft import infer_family
 
     device = choose_device(args.device or None)
+    amp_dtype, use_amp = resolve_amp(args.dtype, device)
+    print(f"[evaluate] device={device} amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}")
     tokenizer = V2Tokenizer.load(args.tokenizer)
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = V2Config.from_dict(payload["config"])
@@ -155,10 +164,10 @@ def main() -> None:
     for family, rows in test.items():
         if not rows:
             continue
-        tensors = infer_family(model, rows, tokenizer, None, device)
+        tensors = infer_family(model, rows, tokenizer, None, device, amp_dtype=amp_dtype)
         temperature = 1.0
         if family in LISTWISE and calib.get(family):
-            calib_tensors = infer_family(model, calib[family], tokenizer, None, device)
+            calib_tensors = infer_family(model, calib[family], tokenizer, None, device, amp_dtype=amp_dtype)
             temperature = fit_temperature(calib_tensors["logits"], calib_tensors["label_gold"].long())
             calibration_payload["temperatures"][family] = temperature
         entry = evaluate_family(family, tensors, temperature)
@@ -167,13 +176,13 @@ def main() -> None:
         print(f"[eval] {family}: {entry}")
 
         if ood.get(family):
-            ood_tensors = infer_family(model, ood[family], tokenizer, None, device)
+            ood_tensors = infer_family(model, ood[family], tokenizer, None, device, amp_dtype=amp_dtype)
             ood_report[family] = evaluate_family(family, ood_tensors, temperature)
 
     # Risk: per-category temperature, then thresholds fitted on the
     # calibrated calibration probabilities (never on test).
     if calib.get("risk"):
-        calib_tensors = infer_family(model, calib["risk"], tokenizer, None, device)
+        calib_tensors = infer_family(model, calib["risk"], tokenizer, None, device, amp_dtype=amp_dtype)
         calib_logits = calib_tensors["binary"].float()
         calib_target = calib_tensors["label_risk"]
         risk_temperatures = fit_risk_temperatures(calib_logits, calib_target)
@@ -186,7 +195,7 @@ def main() -> None:
         thresholds = fit_risk_thresholds(calib_probs, calib_target, max_fpr=0.05)
         calibration_payload["risk_thresholds"] = thresholds
         if "risk" in report:
-            test_tensors = infer_family(model, test["risk"], tokenizer, None, device)
+            test_tensors = infer_family(model, test["risk"], tokenizer, None, device, amp_dtype=amp_dtype)
             test_logits = test_tensors["binary"].float()
             test_probs = torch.sigmoid(test_logits / temperature)
             test_target = test_tensors["label_risk"]
@@ -215,7 +224,7 @@ def main() -> None:
     for family in LISTWISE:
         if not calib.get(family):
             continue
-        tensors = infer_family(model, calib[family], tokenizer, None, device)
+        tensors = infer_family(model, calib[family], tokenizer, None, device, amp_dtype=amp_dtype)
         temperature = float(calibration_payload["temperatures"].get(family, 1.0))
         safe = apply_temperature(tensors["logits"], temperature)
         probs = torch.softmax(safe.masked_fill(~torch.isfinite(safe), -1e4), dim=-1)

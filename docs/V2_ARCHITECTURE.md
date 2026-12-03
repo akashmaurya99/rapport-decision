@@ -172,17 +172,31 @@ pure matmul.
 - **Block isolation.** `block_ids` are 1-based per document *inside* the window.
   Block 0 is never used in pretraining, so no document shares a "header" and no
   document attends to another; packing does not leak across documents.
-- **Deterministic split.** `split_of(window_id)` is a pure hash of the window id,
-  so the ~1.5% dev slice survives restarts and rebuilds unchanged.
+- **Document-level split.** `split_of_doc` is a pure hash of the *document*
+  index. Splitting by window id is wrong when the length changes: a 2048-token
+  dev window is four 512-token windows, ~94% of which would also be training
+  windows. A training window is used only if every document it touches is a
+  train document (~1.5% of windows are dropped), and dev loss is measured on
+  whole held-out documents, padded, from one fixed list sampled at startup.
 - **Length schedule.** `--seq-plan "512:0.35,1024:0.25,2048:0.40"` draws the
   window length per micro-batch, and the last `--long-context-frac` of the run is
   pinned to the longest length so the 2048 bucket is trained, not just visited.
 - **Token budget instead of step count.** `--tokens-target` derives the steps
   from tokens/step, which is how a 1B-token run is actually specified.
+- **Layout mix.** The raw stream has no `[CLS]`, `[GOAL]`, `[STATE]`, `[OPT]`,
+  `[DEC]` or `<task:*>` tokens and never exercises the block-0 header, so a
+  `--layout-frac` share of micro-batches is encoded from SFT rows on the fly.
+  Without it, the decision slots and the header attention pattern are unseen
+  until SFT. The 1B recipe uses 5%.
+- **Token-weighted accumulation.** A 512-token micro-batch used to carry the
+  same weight as a 2048-token one (mean-of-means). Each micro-batch is now
+  scaled by `seq / (avg_seq * accum)`, restoring a per-token mean.
 - **Exact resume.** The checkpoint stores the sampler generator, the global
-  torch/CUDA/MPS RNG states and the *next unconsumed* micro-batch cursor.
-  Verified: a run interrupted after step 3 and resumed reproduces steps 4-6 with
-  a maximum loss difference of `0.0`.
+  torch/CUDA/MPS RNG states, the schedule it was written for, and the *next
+  unconsumed* micro-batch cursor. Dev loss draws from a fixed document list and
+  no longer consumes the training generator, so eval frequency cannot change the
+  training stream. Verified: a run interrupted after step 3 reproduces steps 4-6
+  with a maximum loss difference of `0.0`, and identical dev losses.
 
 ### Corpus v3 composition (1,000,000,785 tokens, 872,650 documents, 21 shards)
 
@@ -296,6 +310,15 @@ truncated to 768. `FamilyBatcher` also buckets rows by a character-count proxy
 before batching: at 2048 a batch that mixes a 200-token row with a 2,000-token
 row pays the padding cost on every row. Bucketing changes batch composition, not
 how often a row is seen.
+
+SFT resume is guarded by a **stream fingerprint** (batch, accumulation, epochs,
+seed, family weights, row counts, budgets). Replaying by micro-batch index is only
+safe if the stream is identical; changing any of those now fails loudly instead
+of silently training on the wrong rows.
+
+The exported bundle records `max_len_by_family`, and `Predictor` prefers it over
+the code constant, so editing `FAMILY_MAX_LEN` cannot silently change how an
+older bundle encodes its inputs.
 
 AMP: `--dtype auto` picks **bf16** on Ampere/Ada, which removes `GradScaler`
 from the 4090 recipe; fp16 still falls back to a scaler. AdamW uses the fused

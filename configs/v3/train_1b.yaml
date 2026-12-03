@@ -41,6 +41,8 @@ pretrain:
     --long-context-frac 0.25
     --lr 6.0e-4 --warmup 1000
     --dtype bfloat16 --compile
+    --layout-data data/v3/train.parquet --layout-frac 0.05 --layout-rows 20000
+    --dev-permille 15 --dev-docs 768 --verify-checksums
     --eval-every 500 --eval-batches 32 --log-every 25 --save-every 250
   tokens_per_step: 90288       # 24 x 3 sequences x 1254 mean tokens
   optimizer_steps: 11075       # ceil(1e9 / 90288)
@@ -51,6 +53,9 @@ pretrain:
 
 sft:
   script: scripts.v2.train_sft
+  data: data/v3              # real rows + 10% verified distillation (docs/DISTILLATION.md)
+  distill_share: 0.10
+  distill_policy: "0% synthetic in pretraining; 10% in SFT; 0% in eval; 0% risk"
   command: >
     python -m scripts.v2.train_sft
     --data-dir data/v3 --tokenizer /data/rapport_corpus_1b/input/tokenizer
@@ -73,12 +78,15 @@ smoke_test:
   must_pass:
     - "corpus copies to local NVMe and manifest verifies (21 shards, 1.000B tokens)"
     - "1 step at 512, 1024 and 2048 each without OOM; peak VRAM <= 21 GB"
+    - "dev loss is identical across two evals at the same step (fixed dev docs)"
+    - "a layout-mix batch contains [DEC] and block 0"
     - "throughput >= 80k tok/s @512 and >= 55k tok/s @2048 with --compile"
     - "loss starts near ln(16384)=9.70 and falls for 50 steps"
     - "kill after a checkpoint, resume, and reproduce the next 3 losses exactly"
     - "dev loss at 2048 is finite and does not increase while the LR warms up"
   then:
     - "run the 300M pilot first (corpus rapport_corpus), compare against v2.1"
+    - "v2.1 probability numbers are invalid (inverted labels); measure from scratch"
     - "only scale to the 1B run if the pilot beats v2.1 on choice/scoring/risk"
 
 pilot:

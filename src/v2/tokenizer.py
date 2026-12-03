@@ -67,6 +67,15 @@ class V2Tokenizer:
             raise ValueError(f"tokenizer is missing special tokens: {missing}")
         if tokenizer.token_to_id(PAD_TOKEN) != 0:
             raise ValueError("tokenizer must assign [PAD] id 0")
+        # ``pretrain_mlm`` masks content with ``ids >= len(SPECIAL_TOKENS)`` and
+        # relies on padding being 0. If a tokenizer ever put specials after the
+        # byte alphabet, [SEP]/[DEC] would silently become maskable targets.
+        special_ids = sorted(int(value) for value in self._special_ids.values())
+        if special_ids != list(range(len(SPECIAL_TOKENS))):
+            raise ValueError(
+                "special tokens must occupy contiguous ids 0..N-1; got "
+                f"{special_ids[:5]}...{special_ids[-3:]}"
+            )
 
     # -- ids -----------------------------------------------------------------
 

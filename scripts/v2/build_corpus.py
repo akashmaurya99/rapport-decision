@@ -326,10 +326,15 @@ def build_probability(limit: int) -> list[dict[str, Any]]:
             label = str(record.get("label", "")).upper()
             if not isinstance(claim, str) or not claim.strip():
                 continue
+            # Polarity: PROBABILITY_OPTIONS[0] is "supported", so a SUPPORTS
+            # claim must point at index 0. This used to be inverted (SUPPORTS
+            # -> 1), which silently taught the model the opposite mapping and
+            # made every probability metric measure agreement with the
+            # inversion. Keep 0 = supported.
             if label == "SUPPORTS":
-                semantic = 1
-            elif label == "REFUTES":
                 semantic = 0
+            elif label == "REFUTES":
+                semantic = 1
             else:
                 continue
             options, gold = _shuffled(list(PROBABILITY_OPTIONS), semantic)

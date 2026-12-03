@@ -41,6 +41,14 @@ the most: choice +4.9 points, scoring pairwise +5.5, risk AUROC +12.0.
 
 ## Calibration and selective prediction (v2.1)
 
+> **Correction (post-hoc):** the probability numbers in this report
+> (0.8288 accuracy, OOD 0.8328, "supported") were computed against **inverted
+> labels** — a `SUPPORTS` claim was labelled "contradicted". The model learned
+> the inversion, so these numbers measure agreement with the defect, not task
+> accuracy. They must not be quoted. The defect is fixed at the source and
+> repaired in `data/v3`; the v3 run is the first valid measurement. Abstention,
+> choice, preference, scoring and risk were not affected.
+
 Per-family temperatures: choice 1.72, preference 1.38, probability 1.17,
 abstention 2.08. Top-label ECE after calibration: **0.012–0.018**.
 

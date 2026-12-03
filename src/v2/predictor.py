@@ -13,7 +13,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import torch
 
@@ -25,7 +25,7 @@ from .config import (
     V2Config,
 )
 from .bundle import has_checksums, verify_checksums, write_checksums
-from .data import encode_decision, family_max_len
+from .data import FAMILY_MAX_LEN, encode_decision, family_max_len
 from .policy import as_dict as policy_dict
 from .policy import family_policy
 from .tokenizer import V2Tokenizer
@@ -126,12 +126,16 @@ class Predictor:
         *,
         device: str | torch.device = "cpu",
         calibration: Calibration | None = None,
+        family_budgets: Mapping[str, int] | None = None,
     ) -> None:
         self.model = model.to(torch.device(device)).eval()
         self.tokenizer = tokenizer
         self.config = config
         self.device = torch.device(device)
         self.calibration = calibration
+        # Persisted with the bundle so a future edit to FAMILY_MAX_LEN cannot
+        # silently change how an older bundle encodes its inputs.
+        self.family_budgets = dict(family_budgets or FAMILY_MAX_LEN)
 
     @classmethod
     def from_bundle(cls, directory: str | os.PathLike[str], device: str = "cpu") -> "Predictor":
@@ -160,7 +164,14 @@ class Predictor:
         calibration = None
         if (path / "calibration.json").is_file():
             calibration = Calibration.load(path / "calibration.json")
-        return cls(model, tokenizer, config, device=device, calibration=calibration)
+        return cls(
+            model,
+            tokenizer,
+            config,
+            device=device,
+            calibration=calibration,
+            family_budgets=payload.get("max_len_by_family"),
+        )
 
     def save_bundle(self, directory: str | os.PathLike[str]) -> Path:
         from safetensors.torch import save_file
@@ -172,7 +183,9 @@ class Predictor:
             for name, tensor in self.model.state_dict().items()
         }
         save_file(state, str(path / "model.safetensors"))
-        (path / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2))
+        payload = self.config.to_dict()
+        payload["max_len_by_family"] = dict(self.family_budgets)
+        (path / "config.json").write_text(json.dumps(payload, indent=2))
         self.tokenizer.save(path)
         (path / "policy.json").write_text(json.dumps(policy_dict(), indent=2))
         if self.calibration is not None:
@@ -206,7 +219,7 @@ class Predictor:
                 request.state,
                 request.options,
                 self.tokenizer,
-                family_max_len(request.family),
+                int(self.family_budgets.get(request.family, family_max_len(request.family))),
             )
             for request in requests
         ]
