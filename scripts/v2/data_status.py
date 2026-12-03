@@ -126,8 +126,9 @@ def check_sft(directory: str, failures: list[str]) -> None:
     resplit = manifest.get("near_dup_resplit") or {}
     if resplit:
         print(
-            f"  split: {resplit.get('method')} clusters={resplit.get('clusters')} "
-            f"moved={resplit.get('rows_moved')} largest={resplit.get('largest_cluster')}"
+            f"  split: {resplit.get('method')} groups={resplit.get('groups')} "
+            f"merged={resplit.get('merged_groups')} moved={resplit.get('rows_moved')} "
+            f"largest={resplit.get('largest_group')} dropped_13gram={resplit.get('decontaminated')}"
         )
     report_path = os.path.join(directory, "near_dup_report.json")
     if os.path.isfile(report_path):
