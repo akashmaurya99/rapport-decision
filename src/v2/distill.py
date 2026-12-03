@@ -301,7 +301,9 @@ def _prob_sum(rng: random.Random) -> dict[str, Any] | None:
 def _prob_divisibility(rng: random.Random) -> dict[str, Any] | None:
     divisor = rng.randint(3, 12)
     quotient = rng.randint(4, 60)
-    remainder = rng.randint(0, divisor - 1)
+    # Half divisible, half not: a binary head trained on 80/20 evidence is a
+    # prior, not a decision rule.
+    remainder = 0 if rng.random() < 0.5 else rng.randint(1, divisor - 1)
     value = divisor * quotient + remainder
     state = (
         f"Claim: {value} is divisible by {divisor}.\n"
@@ -354,6 +356,12 @@ CAPITALS: tuple[tuple[str, str, str], ...] = (
     ("Reykjavik", "Iceland", "Faxafloi bay"),
     ("Brasilia", "Brazil", "the Paranoa basin"),
     ("Pretoria", "South Africa", "the Apies River"),
+    ("Amsterdam", "the Netherlands", "the IJ"),
+    ("Copenhagen", "Denmark", "the Oresund"),
+    ("Stockholm", "Sweden", "Lake Malaren"),
+    ("Warsaw", "Poland", "the Vistula"),
+    ("Prague", "Czechia", "the Vltava"),
+    ("Budapest", "Hungary", "the Danube"),
 )
 _CAPITAL_FACT = "{city} is the capital of {country}."
 _QUESTION = "Which country is {city} the capital of?"
@@ -389,30 +397,50 @@ FILLERS: tuple[str, ...] = (
     "Annual rainfall is concentrated in two distinct seasons.",
     "Several national institutions moved their headquarters there in the 1960s.",
     "The city hosts an international film festival every autumn.",
+    "A ring road built in the 1970s still shapes commuting patterns.",
+    "The central station was rebuilt after a fire in the nineteenth century.",
+    "Local archives record a long history of shipbuilding and trade.",
+    "A university hospital and three research institutes anchor the north side.",
+    "The old market square hosts a weekly farmers' market.",
+    "Regional rail electrification was completed in stages over two decades.",
 )
 
 
 def gen_abstention(rng: random.Random, count: int) -> list[Candidate]:
-    def build(r: random.Random) -> dict[str, Any] | None:
-        sufficient = r.random() < 0.5
-        city, country, water = CAPITALS[r.randrange(len(CAPITALS))]
-        sentences = [filler.format(water=water) for filler in r.sample(FILLERS, 2)]
-        if sufficient:
-            sentences.insert(
-                r.randrange(len(sentences) + 1),
-                _CAPITAL_FACT.format(city=city, country=country),
+    def builder(sufficient: bool):
+        def build(r: random.Random) -> dict[str, Any] | None:
+            city, country, water = CAPITALS[r.randrange(len(CAPITALS))]
+            sentences = [filler.format(water=water) for filler in r.sample(FILLERS, 2)]
+            if sufficient:
+                sentences.insert(
+                    r.randrange(len(sentences) + 1),
+                    _CAPITAL_FACT.format(city=city, country=country),
+                )
+            state = (
+                "Context: " + " ".join(sentences)
+                + "\n\nQuestion: " + _QUESTION.format(city=city)
             )
-        state = (
-            "Context: " + " ".join(sentences)
-            + "\n\nQuestion: " + _QUESTION.format(city=city)
-        )
-        options, gold = _shuffled(r, ABSTENTION_OPTIONS, 0 if sufficient else 1)
-        return make_row(
-            "abstention", state, options, {"gold": gold},
-            generator="abstention_evidence", verified_by="rule:decisive_fact_present",
-        )
+            options, gold = _shuffled(r, ABSTENTION_OPTIONS, 0 if sufficient else 1)
+            return make_row(
+                "abstention", state, options, {"gold": gold},
+                generator="abstention_evidence", verified_by="rule:decisive_fact_present",
+            )
 
-    return _fill(rng, count, build, verify_abstention)
+        return build
+
+    # Build the two branches separately and interleave them. Drawing 50/50 and
+    # deduplicating afterwards drifts to 62/38 because the insufficient branch
+    # has a smaller unique space, and a binary head trained on that is a prior.
+    half = count // 2
+    yes = _fill(rng, half, builder(True), verify_abstention)
+    no = _fill(rng, count - half, builder(False), verify_abstention)
+    out: list[Candidate] = []
+    for index in range(max(len(yes), len(no))):
+        if index < len(yes):
+            out.append(yes[index])
+        if index < len(no):
+            out.append(no[index])
+    return out[:count]
 
 
 # ---------------------------------------------------------------------------
@@ -544,15 +572,67 @@ def gen_choice(rng: random.Random, count: int) -> list[Candidate]:
 # scoring: verified rubric coverage
 # ---------------------------------------------------------------------------
 
-RUBRICS: tuple[tuple[str, tuple[str, str, str]], ...] = (
-    ("a cloud migration plan", ("a rollback plan", "data residency review", "a cost ceiling")),
-    ("an incident postmortem", ("a timeline of events", "a root cause", "owned action items")),
-    ("a vendor security review", ("encryption at rest", "audit logging", "key rotation")),
-    ("a hiring loop", ("a written scorecard", "a structured interview", "a debrief owner")),
-    ("a data retention policy", ("a retention period", "a deletion procedure", "an audit trail")),
-    ("a release checklist", ("a rollback step", "a canary stage", "a sign-off")),
-    ("a customer escalation", ("an impact summary", "a workaround", "a named owner")),
-    ("a quarterly plan", ("a measurable goal", "a budget", "a review date")),
+RUBRIC_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("a cloud migration plan", (
+        "a rollback plan", "data residency review", "a cost ceiling",
+        "a cutover window", "an owner per workload", "post-migration validation")),
+    ("an incident postmortem", (
+        "a timeline of events", "a root cause", "owned action items",
+        "customer impact", "detection gaps", "a follow-up review date")),
+    ("a vendor security review", (
+        "encryption at rest", "audit logging", "key rotation",
+        "an incident contact", "a data processing agreement", "a penetration test report")),
+    ("a hiring loop", (
+        "a written scorecard", "a structured interview", "a debrief owner",
+        "a defined level", "a diverse panel", "a candidate feedback step")),
+    ("a data retention policy", (
+        "a retention period", "a deletion procedure", "an audit trail",
+        "a legal hold rule", "a named owner", "a review cadence")),
+    ("a release checklist", (
+        "a rollback step", "a canary stage", "a sign-off",
+        "a monitoring plan", "a change log entry", "a communication plan")),
+    ("a customer escalation", (
+        "an impact summary", "a workaround", "a named owner",
+        "a resolution timeline", "a root cause hypothesis", "a follow-up commitment")),
+    ("a quarterly plan", (
+        "a measurable goal", "a budget", "a review date",
+        "a named owner", "a dependency list", "a risk register")),
+    ("a disaster recovery drill", (
+        "a recovery time objective", "a failover runbook", "a communication tree",
+        "a data integrity check", "a rollback path", "a lessons-learned review")),
+    ("a procurement decision", (
+        "evaluation criteria", "a total cost estimate", "a security assessment",
+        "a reference check", "an exit clause", "an approval owner")),
+    ("a board update", (
+        "a revenue summary", "a hiring update", "a risk section",
+        "a cash position", "a decision request", "a next-quarter outlook")),
+    ("an accessibility review", (
+        "keyboard navigation", "screen-reader labels", "colour contrast",
+        "focus order", "an audit report", "a remediation owner")),
+    ("a model evaluation report", (
+        "a held-out set description", "a metric definition", "a baseline comparison",
+        "an error analysis", "a limitations section", "a reproducibility note")),
+    ("a data pipeline design", (
+        "a schema contract", "an idempotency guarantee", "a backfill plan",
+        "a monitoring alert", "a retention rule", "an ownership model")),
+    ("a support macro", (
+        "a greeting", "a verification step", "a resolution path",
+        "an escalation rule", "a closing summary", "a tone guideline")),
+    ("a sales proposal", (
+        "a problem statement", "a scoped deliverable", "a price",
+        "a timeline", "an acceptance criterion", "a renewal term")),
+    ("a security incident response", (
+        "a containment step", "an evidence log", "a notification list",
+        "a recovery plan", "a legal review", "a post-incident report")),
+    ("a training curriculum", (
+        "a learning objective", "an assessment method", "a prerequisite",
+        "a time budget", "a feedback loop", "a refresher cadence")),
+    ("a contract review", (
+        "a scope clause", "a liability cap", "a termination right",
+        "a payment term", "a data ownership clause", "a dispute process")),
+    ("a quality audit", (
+        "a sampling method", "a defect taxonomy", "a severity scale",
+        "a remediation owner", "a re-audit date", "a reporting format")),
 )
 
 
@@ -583,7 +663,9 @@ _COVER_PHRASES: tuple[str, ...] = (
 
 def gen_scoring(rng: random.Random, count: int) -> list[Candidate]:
     def build(r: random.Random) -> dict[str, Any] | None:
-        topic, points = r.choice(RUBRICS)
+        topic, pool = r.choice(RUBRIC_TOPICS)
+        points = r.sample(list(pool), 3)
+        r.shuffle(points)
         k_values = sorted(r.sample([0, 1, 2, 3], 3))
         options: list[str] = []
         scores: list[float] = []
