@@ -344,6 +344,36 @@ def mlm_mask(
     return masked, labels
 
 
+class MLMTrainModule(nn.Module):
+    """Trunk + MLM head as one module, so DDP has a single forward to hook.
+
+    The loss is computed on masked positions only; materialising [B, T, vocab]
+    logits would be ~3 GB at seq 2048.
+    """
+
+    def __init__(self, model: "RapportV2", head: "MLMHead") -> None:
+        super().__init__()
+        self.model = model
+        self.head = head
+        self.head.decoder.weight = self.model.token_embedding.weight
+
+    def forward(
+        self,
+        masked: torch.Tensor,
+        attention: torch.Tensor,
+        position_ids: torch.Tensor,
+        block_ids: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden = self.model.encode(masked, attention, position_ids, block_ids)
+        flat = labels.reshape(-1)
+        keep = flat != -100
+        if not bool(keep.any()):
+            return hidden.sum() * 0.0
+        logits = self.head(hidden.reshape(-1, self.model.config.d_model)[keep])
+        return F.cross_entropy(logits.float(), flat[keep])
+
+
 class MLMHead(nn.Module):
     def __init__(self, config: V2Config) -> None:
         super().__init__()
@@ -449,6 +479,11 @@ def main() -> None:
     parser.add_argument("--eval-batches", type=int, default=32)
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--device", default="")
+    parser.add_argument(
+        "--ddp",
+        action="store_true",
+        help="distributed data parallel (launch with torchrun --nproc_per_node=N)",
+    )
     parser.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "fp32"])
     parser.add_argument("--compile", action="store_true", help="torch.compile the model")
     parser.add_argument("--no-fused", action="store_true", help="disable fused AdamW")
@@ -475,6 +510,12 @@ def main() -> None:
         help="verify every shard against the manifest sha256 at startup",
     )
     parser.add_argument(
+        "--gate-tokens",
+        type=int,
+        default=0,
+        help="also save <out>-gate.pt the first time this token count is reached",
+    )
+    parser.add_argument(
         "--allow-schedule-change",
         action="store_true",
         help="permit resuming with a different --steps/--tokens-target (LR curve shifts)",
@@ -489,6 +530,20 @@ def main() -> None:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = choose_device(args.device or None)
+    rank, world, local_rank = 0, 1, 0
+    if args.ddp and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        import torch.distributed as dist
+
+        backend = "nccl" if device.type == "cuda" else "gloo"
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", "29611")
+        dist.init_process_group(backend=backend)
+        rank, world = dist.get_rank(), dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        if device.type == "cuda":
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+    is_main = rank == 0
     tokenizer = V2Tokenizer.load(args.tokenizer)
     seq_plan = parse_seq_plan(args.seq_plan, args.seq)
     max_seq = max(seq for seq, _ in seq_plan)
@@ -533,11 +588,12 @@ def main() -> None:
             layout_rows = [layout_rows[int(index)] for index in sorted(pick)]
         layout_source = LazyRowSource(layout_rows, tokenizer, args.seed)
         print(f"[pretrain] layout mix={args.layout_frac:.1%} {layout_source.stats}")
-    print(
-        f"[pretrain] device={device} seq_plan={[(s, round(w, 3)) for s, w in seq_plan]} "
-        f"mean_seq={avg_seq:.0f}"
-    )
-    print(f"[pretrain] source={source.stats}")
+    if is_main:
+        print(
+            f"[pretrain] device={device} seq_plan={[(s, round(w, 3)) for s, w in seq_plan]} "
+            f"mean_seq={avg_seq:.0f} world={world}"
+        )
+        print(f"[pretrain] source={source.stats}")
 
     tokens_per_step = args.batch * args.accum * avg_seq
     steps = args.steps
@@ -551,14 +607,26 @@ def main() -> None:
     config = load_config(tokenizer, max_seq)
     model = RapportV2(config).to(device)
     head = MLMHead(config).to(device)
-    head.decoder.weight = model.token_embedding.weight  # tied
-    train_model = model
-    if args.compile:
-        train_model = torch.compile(model, dynamic=True)
-        print("[pretrain] torch.compile enabled (dynamic shapes)")
-    print(f"[pretrain] params={model.parameter_count() / 1e6:.2f}M max_len={config.max_len}")
+    module = MLMTrainModule(model, head).to(device)
+    trainer = module
+    if args.ddp and world > 1:
+        trainer = torch.nn.parallel.DistributedDataParallel(
+            module,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            gradient_as_bucket_view=True,
+        )
+        if is_main:
+            print(f"[pretrain] DDP world_size={world} local_rank={local_rank}")
+    elif args.compile:
+        trainer = torch.compile(module, dynamic=True)
+        if is_main:
+            print("[pretrain] torch.compile enabled (dynamic shapes)")
+    if is_main:
+        print(f"[pretrain] params={model.parameter_count() / 1e6:.2f}M max_len={config.max_len}")
+    # Dropout draws from the global RNG; give each rank a different stream.
+    torch.manual_seed(args.seed + rank)
 
-    unique = {id(parameter): parameter for parameter in (*model.parameters(), *head.parameters())}
+    unique = {id(parameter): parameter for parameter in module.parameters()}
     parameters = list(unique.values())
     use_cuda = device.type == "cuda"
     amp_dtype, use_amp = resolve_amp(args.dtype, device)
@@ -579,7 +647,7 @@ def main() -> None:
         f"[pretrain] amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')} "
         f"scaler={'on' if scaler else 'off'}"
     )
-    generator = torch.Generator().manual_seed(args.seed)
+    generator = torch.Generator().manual_seed(args.seed + 100_003 * rank)
     mask_id = tokenizer.id_of("[MASK]")
 
     start_step = 0
@@ -587,8 +655,14 @@ def main() -> None:
     best_dev = float("inf")
     if args.resume and os.path.isfile(args.resume):
         payload = torch.load(args.resume, map_location="cpu", weights_only=False)
-        model.load_state_dict(payload["model"])
-        head.load_state_dict(payload["head"])
+        stored_world = int(payload.get("world_size", 1))
+        if stored_world != world and is_main:
+            print(
+                f"[pretrain] warning: checkpoint was written with world_size={stored_world}, "
+                f"this run uses {world}; effective batch and LR per token differ"
+            )
+        module.model.load_state_dict(payload["model"])
+        module.head.load_state_dict(payload["head"])
         optimizer.load_state_dict(payload["optimizer"])
         if scaler is not None and payload.get("scaler"):
             scaler.load_state_dict(payload["scaler"])
@@ -623,8 +697,14 @@ def main() -> None:
         return torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp)
 
     def dev_loss(batches: int) -> float:
-        model.eval()
-        head.eval()
+        if args.ddp and world > 1:
+            import torch.distributed as dist
+
+            if not is_main:
+                dist.barrier()
+                return 0.0
+        module.model.eval()
+        module.head.eval()
         losses: list[float] = []
         with torch.no_grad():
             for index in range(batches):
@@ -641,33 +721,41 @@ def main() -> None:
                     args.mask_rate,
                 )
                 with autocast():
-                    hidden = train_model.encode(
+                    hidden = module.model.encode(
                         masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]
                     )
                     flat_labels = labels.reshape(-1)
                     keep = flat_labels != -100
-                    logits = head(hidden.reshape(-1, config.d_model)[keep])
+                    logits = module.head(hidden.reshape(-1, config.d_model)[keep])
                     loss = F.cross_entropy(logits.float(), flat_labels[keep])
                 losses.append(float(loss))
-        model.train()
-        head.train()
+        module.model.train()
+        module.head.train()
+        if args.ddp and world > 1:
+            import torch.distributed as dist
+
+            dist.barrier()
         return sum(losses) / max(1, len(losses))
 
-    model.train()
-    head.train()
+    module.train()
     running = 0.0
     micro_window = 0
     tokens_seen = 0
     start_time = time.time()
     total_micro = steps * args.accum
     micro = start_micro
+    gate_saved = False
     seq_weights = torch.tensor([weight for _, weight in seq_plan], dtype=torch.float)
 
     def save(path: str, opt_step: int, dev: float | None = None) -> None:
+        if not is_main:
+            return
         _atomic_save(
             {
-                "model": model.state_dict(),
-                "head": head.state_dict(),
+                "model": module.model.state_dict(),
+                "head": module.head.state_dict(),
+                "world_size": world,
+                "batch_per_rank": args.batch,
                 "optimizer": optimizer.state_dict(),
                 "scaler": scaler.state_dict() if scaler is not None else None,
                 "generator": generator.get_state(),
@@ -728,13 +816,9 @@ def main() -> None:
             args.mask_rate,
         )
         with autocast():
-            hidden = train_model.encode(
-                masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]
+            ce = trainer(
+                masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"], labels
             )
-            flat_labels = labels.reshape(-1)
-            keep = flat_labels != -100
-            logits = head(hidden.reshape(-1, config.d_model)[keep])
-            ce = F.cross_entropy(logits.float(), flat_labels[keep])
             # Token-weighted accumulation: a 512-token micro-batch must not carry
             # the same weight as a 2048-token one. seq/avg_seq restores the
             # per-token mean across the accumulation window.
@@ -757,12 +841,19 @@ def main() -> None:
                 grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
                 optimizer.step()
             global_step = opt_step + 1
-            if global_step % args.log_every == 0:
+            total_tokens = tokens_seen
+            if args.ddp and world > 1:
+                import torch.distributed as dist
+
+                token_tensor = torch.tensor([tokens_seen], device=device, dtype=torch.long)
+                dist.all_reduce(token_tensor)
+                total_tokens = int(token_tensor.item())
+            if is_main and global_step % args.log_every == 0:
                 elapsed = max(1e-6, time.time() - start_time)
                 print(
                     f"[pretrain] step {global_step}/{steps} lr {lr:.2e} seq {seq} "
                     f"loss {running / max(1, micro_window):.4f} "
-                    f"gn {float(grad_norm):.2f} tok/s {tokens_seen / elapsed:.0f}",
+                    f"gn {float(grad_norm):.2f} tok/s {total_tokens / elapsed:.0f}",
                     flush=True,
                 )
                 running = 0.0
@@ -771,24 +862,49 @@ def main() -> None:
                 start_time = time.time()
             if global_step % args.save_every == 0:
                 save(args.out, global_step)
-                print(f"[pretrain] checkpoint @ {global_step} -> {args.out}", flush=True)
+                if args.ddp and world > 1:
+                    torch.distributed.barrier()
+                if is_main:
+                    print(f"[pretrain] checkpoint @ {global_step} -> {args.out}", flush=True)
+                if args.gate_tokens > 0 and not gate_saved:
+                    if global_step * tokens_per_step * world >= args.gate_tokens:
+                        gate_saved = True
+                        save(args.out.replace(".pt", "-gate.pt"), global_step)
+                        if is_main:
+                            print(
+                                f"[pretrain] gate checkpoint at ~"
+                                f"{global_step * tokens_per_step * world / 1e6:.0f}M tokens",
+                                flush=True,
+                            )
             if global_step and global_step % args.eval_every == 0:
                 dev = dev_loss(args.eval_batches)
-                print(f"[pretrain] dev loss {dev:.4f} @ {global_step}", flush=True)
+                if is_main:
+                    print(f"[pretrain] dev loss {dev:.4f} @ {global_step}", flush=True)
                 save(args.out, global_step, dev)
-                save_json(
-                    os.path.join(os.path.dirname(args.out), "pretrain_metrics.json"),
-                    {"step": global_step, "dev_loss": dev, "seq_plan": seq_plan},
-                )
-                if dev < best_dev:
-                    best_dev = dev
-                    save(args.out.replace(".pt", "-best.pt"), global_step, dev)
+                if is_main:
+                    save_json(
+                        os.path.join(os.path.dirname(args.out), "pretrain_metrics.json"),
+                        {"step": global_step, "dev_loss": dev, "seq_plan": seq_plan, "world_size": world},
+                    )
+                    if dev < best_dev:
+                        best_dev = dev
+                        save(args.out.replace(".pt", "-best.pt"), global_step, dev)
 
     if start_micro < total_micro:
         save(args.out, steps)
-        print(f"[pretrain] done -> {args.out}")
-    else:
+        if is_main:
+            print(f"[pretrain] done -> {args.out}")
+    elif is_main:
         print("[pretrain] nothing to run; checkpoint left untouched")
+    if is_main and torch.cuda.is_available():
+        peak = torch.cuda.max_memory_allocated() / 1e9
+        reserved = torch.cuda.max_memory_reserved() / 1e9
+        print(f"[pretrain] peak_vram_gb={peak:.2f} reserved_gb={reserved:.2f}", flush=True)
+    if args.ddp and world > 1:
+        import torch.distributed as dist
+
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
