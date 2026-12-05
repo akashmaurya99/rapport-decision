@@ -615,14 +615,20 @@ def main() -> None:
         )
         print(f"[pretrain] source={source.stats}")
 
+    # Tokens per optimizer step *per rank*; DDP multiplies this by world_size.
     tokens_per_step = args.batch * args.accum * avg_seq
+    global_tokens_per_step = tokens_per_step * world
     steps = args.steps
     if args.tokens_target > 0:
-        steps = max(1, math.ceil(args.tokens_target / tokens_per_step))
-        print(
-            f"[pretrain] tokens_target={args.tokens_target:,} -> {steps} steps "
-            f"({tokens_per_step:,} tokens/step, ~{args.tokens_target / 1e6:.0f}M tokens)"
-        )
+        # Divide by the global tokens/step, otherwise a DDP run silently trains
+        # world_size times the requested budget and overruns the session.
+        steps = max(1, math.ceil(args.tokens_target / global_tokens_per_step))
+        if is_main:
+            print(
+                f"[pretrain] tokens_target={args.tokens_target:,} -> {steps} steps "
+                f"({global_tokens_per_step:,} tokens/step global, world={world}, "
+                f"~{args.tokens_target / 1e6:.0f}M tokens)"
+            )
 
     config = load_config(tokenizer, max_seq)
     model = RapportV2(config).to(device)
