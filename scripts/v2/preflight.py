@@ -205,27 +205,27 @@ def check_mlm_steps(
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
 
-    from scripts.v2.train_sft import _to_device
-    from src.v2.losses import total_loss
+    components: dict[str, float] | str = "skipped (no SFT rows)"
+    choice_rows = [row for row in sft_rows if row["family"] == "choice"][:4]
+    if choice_rows:
+        from scripts.v2.train_sft import _to_device
+        from src.v2.losses import total_loss
 
-    sft_batch = _to_device(
-        collate([row for row in sft_rows if row["family"] == "choice"][:4], tokenizer, None),
-        device,
-    )
-    output = model(
-        sft_batch["input_ids"],
-        sft_batch["attention_mask"],
-        sft_batch["dec_positions"],
-        sft_batch["option_mask"],
-        sft_batch["family_ids"],
-        sft_batch["position_ids"],
-        sft_batch["block_ids"],
-    )
-    sft_loss, components = total_loss("choice", output, sft_batch["labels"])
-    if not torch.isfinite(sft_loss):
-        raise ValueError("non-finite SFT loss")
-    sft_loss.backward()
-    optimizer.step()
+        sft_batch = _to_device(collate(choice_rows, tokenizer, None), device)
+        output = model(
+            sft_batch["input_ids"],
+            sft_batch["attention_mask"],
+            sft_batch["dec_positions"],
+            sft_batch["option_mask"],
+            sft_batch["family_ids"],
+            sft_batch["position_ids"],
+            sft_batch["block_ids"],
+        )
+        sft_loss, components = total_loss("choice", output, sft_batch["labels"])
+        if not torch.isfinite(sft_loss):
+            raise ValueError("non-finite SFT loss")
+        sft_loss.backward()
+        optimizer.step()
     return (
         f"params={model.parameter_count() / 1e6:.2f}M mlm_loss={losses} "
         f"grad={float(grad):.2f} sft={components}"
@@ -311,14 +311,14 @@ def main() -> None:
     else:
         print(f"skip  pretraining corpus: {args.corpus_dir or 'not set'}")
 
-    if train is None:
-        print("skip  model/SFT step: no SFT rows available")
+    if train is None and corpus is None:
+        print("skip  model step: no SFT rows and no pretraining corpus")
         checker.finish()
         return
 
     config = V2Config(vocab_size=tokenizer.vocab_size, max_len=max(seqs))
     model = RapportV2(config).to(device).train()
-    sft_rows = train.to_pylist()[:20000]
+    sft_rows = train.to_pylist()[:20000] if train is not None else []
     checker.check(
         "model + MLM + SFT steps",
         lambda: check_mlm_steps(model, tokenizer, corpus, sft_rows, seqs, device),
