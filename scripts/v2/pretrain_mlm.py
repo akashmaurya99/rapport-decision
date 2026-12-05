@@ -353,9 +353,29 @@ class MLMTrainModule(nn.Module):
 
     def __init__(self, model: "RapportV2", head: "MLMHead") -> None:
         super().__init__()
-        self.model = model
+        # Only the submodules MLM actually trains. Passing the whole RapportV2
+        # would register family_embedding, fusion and the three decision heads,
+        # none of which receive a gradient in MLM, and DDP refuses to continue
+        # once it finds parameters that never contributed to the loss.
+        self.token_embedding = model.token_embedding
+        self.blocks = model.blocks
+        self.norm = model.norm
+        self.dropout = model.dropout
         self.head = head
-        self.head.decoder.weight = self.model.token_embedding.weight
+        self.d_model = model.config.d_model
+        self.head.decoder.weight = self.token_embedding.weight
+
+    def encode(
+        self,
+        input_ids: torch.Tensor,
+        attention: torch.Tensor,
+        position_ids: torch.Tensor,
+        block_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden = self.dropout(self.token_embedding(input_ids))
+        for block in self.blocks:
+            hidden = block(hidden, attention, position_ids, block_ids)
+        return self.norm(hidden)
 
     def forward(
         self,
@@ -365,12 +385,12 @@ class MLMTrainModule(nn.Module):
         block_ids: torch.Tensor,
         labels: torch.Tensor,
     ) -> torch.Tensor:
-        hidden = self.model.encode(masked, attention, position_ids, block_ids)
+        hidden = self.encode(masked, attention, position_ids, block_ids)
         flat = labels.reshape(-1)
         keep = flat != -100
         if not bool(keep.any()):
             return hidden.sum() * 0.0
-        logits = self.head(hidden.reshape(-1, self.model.config.d_model)[keep])
+        logits = self.head(hidden.reshape(-1, self.d_model)[keep])
         return F.cross_entropy(logits.float(), flat[keep])
 
 
@@ -643,10 +663,11 @@ def main() -> None:
         if use_cuda and use_amp and amp_dtype == torch.float16
         else None
     )
-    print(
-        f"[pretrain] amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')} "
-        f"scaler={'on' if scaler else 'off'}"
-    )
+    if is_main:
+        print(
+            f"[pretrain] amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')} "
+            f"scaler={'on' if scaler else 'off'}"
+        )
     generator = torch.Generator().manual_seed(args.seed + 100_003 * rank)
     mask_id = tokenizer.id_of("[MASK]")
 
@@ -661,8 +682,8 @@ def main() -> None:
                 f"[pretrain] warning: checkpoint was written with world_size={stored_world}, "
                 f"this run uses {world}; effective batch and LR per token differ"
             )
-        module.model.load_state_dict(payload["model"])
-        module.head.load_state_dict(payload["head"])
+        model.load_state_dict(payload["model"])
+        head.load_state_dict(payload["head"])
         optimizer.load_state_dict(payload["optimizer"])
         if scaler is not None and payload.get("scaler"):
             scaler.load_state_dict(payload["scaler"])
@@ -703,7 +724,7 @@ def main() -> None:
             if not is_main:
                 dist.barrier()
                 return 0.0
-        module.model.eval()
+        module.eval()
         module.head.eval()
         losses: list[float] = []
         with torch.no_grad():
@@ -721,7 +742,7 @@ def main() -> None:
                     args.mask_rate,
                 )
                 with autocast():
-                    hidden = module.model.encode(
+                    hidden = module.encode(
                         masked, batch["attention_mask"], batch["position_ids"], batch["block_ids"]
                     )
                     flat_labels = labels.reshape(-1)
@@ -729,7 +750,7 @@ def main() -> None:
                     logits = module.head(hidden.reshape(-1, config.d_model)[keep])
                     loss = F.cross_entropy(logits.float(), flat_labels[keep])
                 losses.append(float(loss))
-        module.model.train()
+        module.train()
         module.head.train()
         if args.ddp and world > 1:
             import torch.distributed as dist
@@ -752,8 +773,8 @@ def main() -> None:
             return
         _atomic_save(
             {
-                "model": module.model.state_dict(),
-                "head": module.head.state_dict(),
+                "model": model.state_dict(),
+                "head": head.state_dict(),
                 "world_size": world,
                 "batch_per_rank": args.batch,
                 "optimizer": optimizer.state_dict(),
