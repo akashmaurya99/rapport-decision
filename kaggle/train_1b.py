@@ -37,6 +37,17 @@ SUMMARY = os.path.join(WORK, "SUMMARY.json")
 LOG = os.path.join(WORK, "run.log")
 
 CORPUS_URL = "https://drive.google.com/drive/folders/1lXzHGzlXvjsAl-kQ_Gk6EvvSL7GBypXq"
+# Individual ids from the shared folder: the manifest first tells us exactly
+# which shards must exist, so the 2 GB download can be verified and resumed
+# file-by-file instead of relying on one folder scrape.
+DRIVE_FILES = {
+    "manifest.json": "15atbtI5JwLI8TAgpbt7VokZoVUC5LZCm",
+    "SHA256SUMS": "1zGMytKL__DTBV0V8JhQ0UzQTbVVjGlf9",
+}
+DRIVE_FOLDERS = {
+    "shards": "1Jtt76J3IyUi1CJj_m0v28Kmnj8dGJmUq",
+    "input": "1mTKrGz-yqHUzmjBAKuhLIFbuc-wNAowT",
+}
 SESSION_LIMIT = 43_200  # 12 h, the Kaggle maximum
 MARGIN = 1_800  # leave time to package and finish cleanly
 
@@ -59,30 +70,92 @@ def write_summary() -> None:
         json.dump(STATE, handle, indent=2)
 
 
+def _place(name: str) -> str | None:
+    """Find a downloaded file anywhere under CORPUS and return its path."""
+    for root, _, files in os.walk(CORPUS):
+        if name in files:
+            return os.path.join(root, name)
+    return None
+
+
+def _gdown_file(file_id: str, target: str) -> bool:
+    import gdown
+
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    for attempt in range(1, 6):
+        try:
+            gdown.download(id=file_id, output=target, quiet=True, resume=True)
+        except Exception as error:  # noqa: BLE001 - retried below
+            log(f"file {os.path.basename(target)} attempt {attempt}: {error!r}")
+        if os.path.isfile(target) and os.path.getsize(target) > 0:
+            return True
+        time.sleep(5 * attempt)
+    return False
+
+
+def _gdown_folder(folder_id: str) -> None:
+    import gdown
+
+    for attempt in range(1, 6):
+        try:
+            gdown.download_folder(
+                url=f"https://drive.google.com/drive/folders/{folder_id}",
+                output=CORPUS,
+                quiet=True,
+                use_cookies=False,
+                remaining_ok=True,
+            )
+        except Exception as error:  # noqa: BLE001 - retried below
+            log(f"folder {folder_id} attempt {attempt}: {error!r}")
+        time.sleep(10 * attempt)
+
+
 def download_corpus() -> None:
     STATE["stage"] = "download"
     write_summary()
-    if os.path.isfile(os.path.join(CORPUS, "manifest.json")):
-        log("corpus already present")
-        return
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gdown"], check=True)
-    os.makedirs(CORPUS, exist_ok=True)
-    last = ""
-    for attempt in range(1, 4):
-        log(f"gdown folder attempt {attempt}")
-        proc = subprocess.run(
-            [
-                sys.executable, "-m", "gdown", "--folder", "--remaining-ok",
-                "--no-cookies", CORPUS_URL, "-O", CORPUS,
-            ],
-            text=True,
-            capture_output=True,
-        )
-        last = (proc.stdout or "")[-800:] + (proc.stderr or "")[-800:]
-        if os.path.isfile(os.path.join(CORPUS, "manifest.json")):
-            return
-        time.sleep(30 * attempt)
-    raise RuntimeError(f"could not download the corpus:\n{last}")
+    os.makedirs(os.path.join(CORPUS, "shards"), exist_ok=True)
+    os.makedirs(os.path.join(CORPUS, "input", "tokenizer"), exist_ok=True)
+
+    manifest_path = os.path.join(CORPUS, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        log("manifest first")
+        if not _gdown_file(DRIVE_FILES["manifest.json"], manifest_path):
+            raise RuntimeError("could not download manifest.json")
+    manifest = json.load(open(manifest_path))
+    # The manifest names every shard and offsets file; only those are required.
+    expected = []
+    for shard in manifest.get("shards", []):
+        expected.extend([shard["file"], shard["offsets"]])
+    missing = [name for name in expected if not _place(name)]
+    log(f"corpus files present={len(expected) - len(missing)}/{len(expected)}")
+    if missing:
+        _gdown_folder(DRIVE_FOLDERS["shards"])
+        for name in expected:
+            found = _place(name)
+            if found and os.path.abspath(found) != os.path.abspath(os.path.join(CORPUS, "shards", name)):
+                shutil.move(found, os.path.join(CORPUS, "shards", name))
+        missing = [name for name in expected if not os.path.isfile(os.path.join(CORPUS, "shards", name))]
+        if missing:
+            raise RuntimeError(f"{len(missing)} shard files missing after download: {missing[:4]}")
+
+    tokenizer_file = os.path.join(CORPUS, "input", "tokenizer", "tokenizer.json")
+    if not os.path.isfile(tokenizer_file):
+        _gdown_folder(DRIVE_FOLDERS["input"])
+        found = _place("tokenizer.json")
+        if found:
+            shutil.copy2(found, tokenizer_file)
+        for meta in ("tokenizer_meta.json",):
+            found_meta = _place(meta)
+            if found_meta:
+                shutil.copy2(found_meta, os.path.join(CORPUS, "input", "tokenizer", meta))
+    if not os.path.isfile(tokenizer_file):
+        raise RuntimeError("tokenizer.json missing after download")
+
+    sums = os.path.join(CORPUS, "SHA256SUMS")
+    if not os.path.isfile(sums):
+        _gdown_file(DRIVE_FILES["SHA256SUMS"], sums)
+    log("corpus download complete")
 
 
 def verify_corpus() -> None:
