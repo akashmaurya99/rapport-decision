@@ -1,0 +1,307 @@
+"""Kaggle SFT driver: pretrained checkpoint -> fine-tune -> evaluate -> bundle.
+
+Runs after the 1B pretraining kernel. It looks for, in order:
+
+* the pretrained checkpoint in ``/kaggle/input`` (the pretrain kernel output,
+  attached as a data source, possibly inside the artifacts zip);
+* the SFT corpus in ``/kaggle/input`` (a private dataset upload of ``data/v3``);
+  if absent it rebuilds it from the permissive sources over the network;
+* the tokenizer in the corpus or the pretraining corpus folder.
+
+Then it fine-tunes, evaluates on the real held-out split, exports a verified
+bundle, and packages everything.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = "/kaggle/working"
+RUN = os.path.join(WORK, "runs_sft")
+SUMMARY = os.path.join(WORK, "SFT_SUMMARY.json")
+LOG = os.path.join(WORK, "sft_driver.log")
+INPUT = "/kaggle/input"
+INPUT_FOLDER_ID = "1mTKrGz-yqHUzmjBAKuhLIFbuc-wNAowT"  # corpus input/ (tokenizer)
+
+STATE: dict = {"started": time.time(), "stage": "start"}
+
+
+def log(message: str) -> None:
+    line = f"[sft] {message}"
+    print(line, flush=True)
+    with open(LOG, "a") as handle:
+        handle.write(line + "\n")
+
+
+def write_summary() -> None:
+    with open(SUMMARY, "w") as handle:
+        json.dump(STATE, handle, indent=2)
+
+
+def run(
+    cmd: list[str], cwd: str | None = None, timeout: int | None = None
+) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout)
+
+
+def find_file(name: str, root: str = INPUT) -> str | None:
+    for directory, _, files in os.walk(root):
+        if name in files:
+            return os.path.join(directory, name)
+    return None
+
+
+def find_sft_dir() -> str | None:
+    for directory, _, files in os.walk(INPUT):
+        if {"train.parquet", "dev.parquet", "test.parquet"} <= set(files):
+            return directory
+    return None
+
+
+def ensure_pretrained() -> str:
+    path = find_file("pretrain-best.pt") or find_file("pretrain.pt")
+    if path:
+        log(f"pretrained checkpoint: {path}")
+        return path
+    for directory, _, files in os.walk(INPUT):
+        for name in files:
+            if not name.endswith(".zip"):
+                continue
+            archive = os.path.join(directory, name)
+            with zipfile.ZipFile(archive) as bundle:
+                candidates = [n for n in bundle.namelist() if n.endswith("pretrain-best.pt")]
+                candidates += [n for n in bundle.namelist() if n.endswith("pretrain.pt")]
+                if candidates:
+                    out = os.path.join(WORK, "pretrain")
+                    bundle.extract(candidates[0], out)
+                    path = os.path.join(out, candidates[0])
+                    log(f"extracted {candidates[0]} from {archive}")
+                    return path
+    raise RuntimeError(
+        "no pretrained checkpoint in /kaggle/input; attach the pretrain kernel "
+        "output or upload pretrain-best.pt as a dataset"
+    )
+
+
+def ensure_tokenizer(sft_dir: str) -> str:
+    for candidate in (os.path.join(sft_dir, "tokenizer"), os.path.join(WORK, "tokenizer")):
+        if os.path.isfile(os.path.join(candidate, "tokenizer.json")):
+            return candidate
+    found = find_file("tokenizer.json", INPUT)
+    if found:
+        target = os.path.join(WORK, "tokenizer")
+        os.makedirs(target, exist_ok=True)
+        shutil.copy2(found, os.path.join(target, "tokenizer.json"))
+        meta = find_file("tokenizer_meta.json", INPUT)
+        if meta:
+            shutil.copy2(meta, os.path.join(target, "tokenizer_meta.json"))
+        return target
+    import gdown
+
+    target = os.path.join(WORK, "tokenizer_src")
+    log("downloading tokenizer from the corpus folder")
+    gdown.download_folder(
+        url=f"https://drive.google.com/drive/folders/{INPUT_FOLDER_ID}",
+        output=target,
+        quiet=True,
+        use_cookies=False,
+        remaining_ok=True,
+    )
+    found = find_file("tokenizer.json", target)
+    if not found:
+        raise RuntimeError("tokenizer.json unavailable")
+    out = os.path.join(WORK, "tokenizer")
+    os.makedirs(out, exist_ok=True)
+    shutil.copy2(found, os.path.join(out, "tokenizer.json"))
+    meta = find_file("tokenizer_meta.json", target)
+    if meta:
+        shutil.copy2(meta, os.path.join(out, "tokenizer_meta.json"))
+    return out
+
+
+def rebuild_sft() -> str:
+    log("no SFT corpus in /kaggle/input; rebuilding from permissive sources")
+    run([sys.executable, "-m", "pip", "install", "-q", "datasets"])
+    real = os.path.join(REPO, "data", "v2")
+    out = os.path.join(REPO, "data", "v3")
+    proc = run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.v2.build_corpus",
+            "--out",
+            real,
+            "--per-family",
+            "40000",
+            "--v3",
+        ],
+        cwd=REPO,
+        timeout=10800,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"corpus build failed:\n{proc.stdout[-1500:]}{proc.stderr[-800:]}")
+    proc = run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.v2.build_distill_corpus",
+            "--real-dir",
+            real,
+            "--out",
+            out,
+            "--max-share",
+            "0.10",
+        ],
+        cwd=REPO,
+        timeout=5400,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"distill build failed:\n{proc.stdout[-1500:]}{proc.stderr[-800:]}")
+    return out
+
+
+def main() -> None:
+    os.makedirs(RUN, exist_ok=True)
+    try:
+        STATE["stage"] = "locate"
+        write_summary()
+        checkpoint = ensure_pretrained()
+        sft_dir = find_sft_dir() or rebuild_sft()
+        tokenizer = ensure_tokenizer(sft_dir)
+        STATE.update({"checkpoint": checkpoint, "sft_dir": sft_dir, "tokenizer": tokenizer})
+        log(f"sft corpus={sft_dir} tokenizer={tokenizer}")
+
+        STATE["stage"] = "train"
+        write_summary()
+        proc = run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.v2.train_sft",
+                "--data-dir",
+                sft_dir,
+                "--tokenizer",
+                tokenizer,
+                "--init",
+                checkpoint,
+                "--out",
+                os.path.join(RUN, "sft"),
+                "--epochs",
+                "3",
+                "--batch",
+                "16",
+                "--accum",
+                "4",
+                "--dtype",
+                "float16",
+                "--family-weights",
+                "choice=2.0,scoring=1.5,risk=1.5",
+                "--eval-every",
+                "250",
+                "--patience",
+                "4",
+            ],
+            cwd=REPO,
+            timeout=21600,
+        )
+        STATE["train_returncode"] = proc.returncode
+        log((proc.stdout or "")[-2000:])
+        if proc.returncode != 0:
+            raise RuntimeError(f"SFT failed:\n{proc.stderr[-1200:]}")
+
+        STATE["stage"] = "evaluate"
+        write_summary()
+        proc = run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.v2.evaluate",
+                "--data-dir",
+                sft_dir,
+                "--tokenizer",
+                tokenizer,
+                "--checkpoint",
+                os.path.join(RUN, "sft", "best.pt"),
+                "--out",
+                os.path.join(RUN, "report"),
+                "--dtype",
+                "float16",
+            ],
+            cwd=REPO,
+            timeout=3600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"evaluate failed:\n{proc.stdout[-1200:]}{proc.stderr[-800:]}")
+
+        STATE["stage"] = "export"
+        write_summary()
+        bundle = os.path.join(RUN, "bundle")
+        proc = run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.v2.export",
+                "--checkpoint",
+                os.path.join(RUN, "sft", "best.pt"),
+                "--tokenizer",
+                tokenizer,
+                "--out",
+                bundle,
+                "--calibration",
+                os.path.join(RUN, "report", "calibration.json"),
+            ],
+            cwd=REPO,
+            timeout=1800,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"export failed:\n{proc.stdout[-1200:]}{proc.stderr[-800:]}")
+        proc = run(
+            [sys.executable, "-m", "scripts.v2.verify_bundle", "--bundle", bundle],
+            cwd=REPO,
+            timeout=1800,
+        )
+        STATE["bundle_verified"] = proc.returncode == 0
+        if proc.returncode != 0:
+            raise RuntimeError(f"bundle verification failed:\n{proc.stdout[-1200:]}")
+
+        STATE["stage"] = "package"
+        write_summary()
+        archive = os.path.join(WORK, "rapport_sft_artifacts.zip")
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zipped:
+            for name in ("best.pt", "last.pt"):
+                path = os.path.join(RUN, "sft", name)
+                if os.path.isfile(path):
+                    zipped.write(path, os.path.join("sft", name))
+            for name in ("dev_metrics.json", "calibration.json"):
+                path = os.path.join(RUN, "report", name)
+                if os.path.isfile(path):
+                    zipped.write(path, os.path.join("report", name))
+            for name in os.listdir(bundle):
+                path = os.path.join(bundle, name)
+                if os.path.isfile(path):
+                    zipped.write(path, os.path.join("bundle", name))
+            zipped.write(SUMMARY, "SFT_SUMMARY.json")
+            zipped.write(LOG, "sft_driver.log")
+        STATE["artifacts"] = {"zip_mb": round(os.path.getsize(archive) / 1e6, 1)}
+        STATE["ok"] = True
+        log(f"packaged -> {archive}")
+    except Exception as error:  # noqa: BLE001
+        STATE["ok"] = False
+        STATE["error"] = repr(error)
+        log(f"FAILED at {STATE['stage']}: {error}")
+        raise SystemExit(1) from error
+    finally:
+        write_summary()
+
+
+if __name__ == "__main__":
+    main()
