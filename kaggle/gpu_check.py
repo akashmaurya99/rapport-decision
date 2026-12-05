@@ -4,6 +4,7 @@ Runs the real trainer on a synthetic corpus, single-GPU and DDP, at 512 and 2048
 and writes /kaggle/working/gpu_check.json. Exits non-zero when the second GPU is
 missing or the DDP speedup is not close to 2x.
 """
+
 from __future__ import annotations
 
 import json
@@ -22,7 +23,9 @@ TOK = os.path.join(CORPUS, "tokenizer")
 OUT = os.path.join(ROOT, "gpu_check.json")
 
 
-def sh(cmd: list[str], cwd: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+def sh(
+    cmd: list[str], cwd: str | None = None, env: dict | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
 
 
@@ -32,7 +35,6 @@ def make_corpus() -> int:
     os.makedirs(os.path.join(CORPUS, "shards"), exist_ok=True)
     rng = np.random.default_rng(0)
     lengths = [512, 900, 150, 1200, 64, 2000, 40, 1024] * 700  # ~4.1M tokens
-    import numpy as _np
 
     from src.v2.tokenizer import train_tokenizer
 
@@ -68,16 +70,43 @@ def bench(mode: str, seq: int, steps: int, batch: int) -> dict:
     out = os.path.join(ROOT, f"bench_{mode}_{seq}.pt")
     log = os.path.join(ROOT, f"bench_{mode}_{seq}.log")
     common = [
-        "--tokens-dir", CORPUS, "--tokenizer", TOK, "--out", out,
-        "--steps", str(steps), "--batch", str(batch), "--accum", "1",
-        "--seq-plan", f"{seq}:1.0", "--dev-permille", "200", "--dev-docs", "64",
-        "--eval-every", "100000", "--save-every", "100000", "--log-every", "1",
-        "--dtype", "float16",
+        "--tokens-dir",
+        CORPUS,
+        "--tokenizer",
+        TOK,
+        "--out",
+        out,
+        "--steps",
+        str(steps),
+        "--batch",
+        str(batch),
+        "--accum",
+        "1",
+        "--seq-plan",
+        f"{seq}:1.0",
+        "--dev-permille",
+        "200",
+        "--dev-docs",
+        "64",
+        "--eval-every",
+        "100000",
+        "--save-every",
+        "100000",
+        "--log-every",
+        "1",
+        "--dtype",
+        "float16",
     ]
     if mode == "ddp":
         cmd = [
-            sys.executable, "-m", "torch.distributed.run", "--standalone",
-            "--nproc_per_node=2", "scripts/v2/pretrain_mlm.py", "--ddp", *common,
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc_per_node=2",
+            "scripts/v2/pretrain_mlm.py",
+            "--ddp",
+            *common,
         ]
     else:
         cmd = [sys.executable, "-m", "scripts.v2.pretrain_mlm", *common]

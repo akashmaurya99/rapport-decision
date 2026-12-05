@@ -61,7 +61,9 @@ def log(message: str) -> None:
         handle.write(line + "\n")
 
 
-def run(cmd: list[str], cwd: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str], cwd: str | None = None, timeout: int | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout)
 
 
@@ -133,9 +135,13 @@ def download_corpus() -> None:
         _gdown_folder(DRIVE_FOLDERS["shards"])
         for name in expected:
             found = _place(name)
-            if found and os.path.abspath(found) != os.path.abspath(os.path.join(CORPUS, "shards", name)):
+            if found and os.path.abspath(found) != os.path.abspath(
+                os.path.join(CORPUS, "shards", name)
+            ):
                 shutil.move(found, os.path.join(CORPUS, "shards", name))
-        missing = [name for name in expected if not os.path.isfile(os.path.join(CORPUS, "shards", name))]
+        missing = [
+            name for name in expected if not os.path.isfile(os.path.join(CORPUS, "shards", name))
+        ]
         if missing:
             raise RuntimeError(f"{len(missing)} shard files missing after download: {missing[:4]}")
 
@@ -163,7 +169,9 @@ def verify_corpus() -> None:
     write_summary()
     manifest = json.load(open(os.path.join(CORPUS, "manifest.json")))
     shards = manifest.get("shards", [])
-    missing = [s["file"] for s in shards if not os.path.isfile(os.path.join(CORPUS, "shards", s["file"]))]
+    missing = [
+        s["file"] for s in shards if not os.path.isfile(os.path.join(CORPUS, "shards", s["file"]))
+    ]
     if missing:
         raise RuntimeError(f"{len(missing)} shard files missing, e.g. {missing[:3]}")
     sums = os.path.join(CORPUS, "SHA256SUMS")
@@ -172,7 +180,11 @@ def verify_corpus() -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"SHA256SUMS mismatch: {proc.stdout[-800:]}{proc.stderr[-400:]}")
         log("sha256 verified")
-    STATE["corpus"] = {"tokens": manifest.get("tokens"), "docs": manifest.get("docs"), "shards": len(shards)}
+    STATE["corpus"] = {
+        "tokens": manifest.get("tokens"),
+        "docs": manifest.get("docs"),
+        "shards": len(shards),
+    }
     log(f"corpus ok: {STATE['corpus']}")
 
 
@@ -196,15 +208,44 @@ def _rates(text: str) -> list[int]:
 def bench(mode: str, seq: int, steps: int, batch: int) -> dict:
     out = os.path.join(WORK, f"gate_{mode}_{seq}.pt")
     common = [
-        "--tokens-dir", CORPUS, "--tokenizer", os.path.join(CORPUS, "input", "tokenizer"),
-        "--out", out, "--steps", str(steps), "--batch", str(batch), "--accum", "1",
-        "--seq-plan", f"{seq}:1.0", "--dev-permille", "15", "--dev-docs", "64",
-        "--eval-every", "100000", "--save-every", "100000", "--log-every", "1",
-        "--dtype", "float16",
+        "--tokens-dir",
+        CORPUS,
+        "--tokenizer",
+        os.path.join(CORPUS, "input", "tokenizer"),
+        "--out",
+        out,
+        "--steps",
+        str(steps),
+        "--batch",
+        str(batch),
+        "--accum",
+        "1",
+        "--seq-plan",
+        f"{seq}:1.0",
+        "--dev-permille",
+        "15",
+        "--dev-docs",
+        "64",
+        "--eval-every",
+        "100000",
+        "--save-every",
+        "100000",
+        "--log-every",
+        "1",
+        "--dtype",
+        "float16",
     ]
     if mode == "ddp":
-        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone",
-               "--nproc_per_node=2", "scripts/v2/pretrain_mlm.py", "--ddp", *common]
+        cmd = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc_per_node=2",
+            "scripts/v2/pretrain_mlm.py",
+            "--ddp",
+            *common,
+        ]
     else:
         cmd = [sys.executable, "-m", "scripts.v2.pretrain_mlm", *common]
     proc = run(cmd, cwd=REPO, timeout=1800)
@@ -214,7 +255,10 @@ def bench(mode: str, seq: int, steps: int, batch: int) -> dict:
     rates = _rates(text)
     vram = [float(m.group(1)) for m in re.finditer(r"peak_vram_gb=([\d.]+)", text)]
     return {
-        "mode": mode, "seq": seq, "batch": batch, "returncode": proc.returncode,
+        "mode": mode,
+        "seq": seq,
+        "batch": batch,
+        "returncode": proc.returncode,
         "tok_per_s": round(sum(rates) / len(rates)) if rates else 0,
         "peak_vram_gb": vram[-1] if vram else None,
         "tail": text[-800:] if proc.returncode else "",
@@ -232,7 +276,9 @@ def gate() -> dict:
             results.append(result)
     speedups = {}
     for seq in (512, 2048):
-        single = next((r["tok_per_s"] for r in results if r["mode"] == "single" and r["seq"] == seq), 0)
+        single = next(
+            (r["tok_per_s"] for r in results if r["mode"] == "single" and r["seq"] == seq), 0
+        )
         ddp = next((r["tok_per_s"] for r in results if r["mode"] == "ddp" and r["seq"] == seq), 0)
         speedups[str(seq)] = round(ddp / single, 3) if single else 0.0
     ok = all(r["returncode"] == 0 for r in results) and all(v >= 1.5 for v in speedups.values())
@@ -263,10 +309,15 @@ def plan_budget(gate_result: dict) -> dict:
     budget_tokens = min(1_000_000_000, int(blended * usable))
     steps = max(1, int(budget_tokens / tokens_per_step))
     plan = {
-        "world": world, "batch_per_rank": batch, "accum": accum,
-        "avg_seq": round(avg_seq), "tokens_per_step": round(tokens_per_step),
-        "blended_tok_per_s": round(blended), "usable_seconds": round(usable),
-        "budget_tokens": budget_tokens, "steps": steps,
+        "world": world,
+        "batch_per_rank": batch,
+        "accum": accum,
+        "avg_seq": round(avg_seq),
+        "tokens_per_step": round(tokens_per_step),
+        "blended_tok_per_s": round(blended),
+        "usable_seconds": round(usable),
+        "budget_tokens": budget_tokens,
+        "steps": steps,
         "eta_hours": round(steps * tokens_per_step / blended / 3600, 2),
     }
     STATE["plan"] = plan
@@ -279,19 +330,47 @@ def train(plan: dict) -> int:
     STATE["stage"] = "train"
     write_summary()
     cmd = [
-        "--tokens-dir", CORPUS, "--tokenizer", os.path.join(CORPUS, "input", "tokenizer"),
-        "--out", os.path.join(CKPT, "pretrain.pt"),
-        "--tokens-target", str(plan["budget_tokens"]),
-        "--batch", str(plan["batch_per_rank"]), "--accum", str(plan["accum"]),
-        "--seq-plan", "512:0.35,1024:0.25,2048:0.40", "--long-context-frac", "0.25",
-        "--dtype", "float16", "--gate-tokens", "300000000",
-        "--eval-every", "500", "--eval-batches", "16",
-        "--save-every", "250", "--log-every", "25",
+        "--tokens-dir",
+        CORPUS,
+        "--tokenizer",
+        os.path.join(CORPUS, "input", "tokenizer"),
+        "--out",
+        os.path.join(CKPT, "pretrain.pt"),
+        "--tokens-target",
+        str(plan["budget_tokens"]),
+        "--batch",
+        str(plan["batch_per_rank"]),
+        "--accum",
+        str(plan["accum"]),
+        "--seq-plan",
+        "512:0.35,1024:0.25,2048:0.40",
+        "--long-context-frac",
+        "0.25",
+        "--dtype",
+        "float16",
+        "--gate-tokens",
+        "300000000",
+        "--eval-every",
+        "500",
+        "--eval-batches",
+        "16",
+        "--save-every",
+        "250",
+        "--log-every",
+        "25",
     ]
     os.makedirs(CKPT, exist_ok=True)
     if plan["world"] == 2:
-        argv = [sys.executable, "-m", "torch.distributed.run", "--standalone",
-                "--nproc_per_node=2", "scripts/v2/pretrain_mlm.py", "--ddp", *cmd]
+        argv = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc_per_node=2",
+            "scripts/v2/pretrain_mlm.py",
+            "--ddp",
+            *cmd,
+        ]
     else:
         argv = [sys.executable, "-m", "scripts.v2.pretrain_mlm", *cmd]
     deadline = STATE["started"] + SESSION_LIMIT - 900
@@ -314,10 +393,14 @@ def train(plan: dict) -> int:
 
 def package() -> None:
     STATE["stage"] = "package"
-    files = sorted(
-        (f for f in os.listdir(CKPT) if f.endswith(".pt")),
-        key=lambda name: os.path.getmtime(os.path.join(CKPT, name)),
-    ) if os.path.isdir(CKPT) else []
+    files = (
+        sorted(
+            (f for f in os.listdir(CKPT) if f.endswith(".pt")),
+            key=lambda name: os.path.getmtime(os.path.join(CKPT, name)),
+        )
+        if os.path.isdir(CKPT)
+        else []
+    )
     archive = os.path.join(WORK, "rapport_pretrain_artifacts.zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
         for name in files:
@@ -356,7 +439,12 @@ def main() -> None:
     finally:
         write_summary()
         if os.path.isdir(WORK):
-            for name in ("gate_single_512.pt", "gate_single_2048.pt", "gate_ddp_512.pt", "gate_ddp_2048.pt"):
+            for name in (
+                "gate_single_512.pt",
+                "gate_single_2048.pt",
+                "gate_ddp_512.pt",
+                "gate_ddp_2048.pt",
+            ):
                 path = os.path.join(WORK, name)
                 if os.path.isfile(path):
                     os.remove(path)
