@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = "/kaggle/working"
-CORPUS = os.path.join(WORK, "rapport_corpus_1b")
+CORPUS = os.environ.get("RAPPORT_CORPUS_DIR") or os.path.join(WORK, "rapport_corpus_1b")
 RUN = os.path.join(WORK, "runs_v3")
 CKPT = os.path.join(WORK, "checkpoints")
 SUMMARY = os.path.join(WORK, "SUMMARY.json")
@@ -49,7 +49,9 @@ DRIVE_FOLDERS = {
     "shards": "1Jtt76J3IyUi1CJj_m0v28Kmnj8dGJmUq",
     "input": "1mTKrGz-yqHUzmjBAKuhLIFbuc-wNAowT",
 }
-SESSION_LIMIT = 43_200  # 12 h, the Kaggle maximum
+# Kaggle allows 12 h; an interactive session can be shorter, so the launcher can
+# pass RAPPORT_SESSION_LIMIT (e.g. 32400 for a 9 h interactive window).
+SESSION_LIMIT = int(os.environ.get("RAPPORT_SESSION_LIMIT", "43200"))
 MARGIN = 1_800  # leave time to package and finish cleanly
 
 STATE: dict = {"stage": "start", "started": time.time()}
@@ -463,11 +465,12 @@ def package() -> None:
 def main() -> None:
     global CORPUS
     try:
-        attached = locate_corpus_input()
+        attached = os.environ.get("RAPPORT_CORPUS_DIR") or locate_corpus_input()
         if attached:
             CORPUS = attached
-            log(f"using attached corpus dataset at {CORPUS}")
+            log(f"using attached corpus at {CORPUS}")
         else:
+            log("no attached corpus found; falling back to the Drive download")
             download_corpus()
         verify_corpus()
         preflight()
