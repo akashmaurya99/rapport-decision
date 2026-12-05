@@ -38,13 +38,20 @@ STATE: dict = {"started": time.time(), "stage": "start"}
 def log(message: str) -> None:
     line = f"[sft] {message}"
     print(line, flush=True)
-    with open(LOG, "a") as handle:
-        handle.write(line + "\n")
+    try:
+        with open(LOG, "a") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
 
 
 def write_summary() -> None:
-    with open(SUMMARY, "w") as handle:
-        json.dump(STATE, handle, indent=2)
+    try:
+        os.makedirs(os.path.dirname(SUMMARY), exist_ok=True)
+        with open(SUMMARY, "w") as handle:
+            json.dump(STATE, handle, indent=2)
+    except OSError:
+        pass
 
 
 def run(
