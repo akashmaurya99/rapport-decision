@@ -416,6 +416,14 @@ def package() -> None:
             path = os.path.join(WORK, extra)
             if os.path.isfile(path):
                 bundle.write(path, extra)
+        # Ship the tokenizer with the weights: SFT must use the exact tokenizer
+        # the checkpoint was trained with, not whatever it finds later.
+        tokenizer_dir = os.path.join(CORPUS, "input", "tokenizer")
+        if os.path.isdir(tokenizer_dir):
+            for name in sorted(os.listdir(tokenizer_dir)):
+                path = os.path.join(tokenizer_dir, name)
+                if os.path.isfile(path):
+                    bundle.write(path, os.path.join("tokenizer", name))
     STATE["artifacts"] = {
         "checkpoints": files,
         "zip_mb": round(os.path.getsize(archive) / 1e6, 1),
