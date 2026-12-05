@@ -35,6 +35,7 @@ RUN = os.path.join(WORK, "runs_v3")
 CKPT = os.path.join(WORK, "checkpoints")
 SUMMARY = os.path.join(WORK, "SUMMARY.json")
 LOG = os.path.join(WORK, "run.log")
+INPUT = "/kaggle/input"
 
 CORPUS_URL = "https://drive.google.com/drive/folders/1lXzHGzlXvjsAl-kQ_Gk6EvvSL7GBypXq"
 # Individual ids from the shared folder: the manifest first tells us exactly
@@ -77,6 +78,32 @@ def write_summary() -> None:
             json.dump(STATE, handle, indent=2)
     except OSError:
         pass
+
+
+def locate_corpus_input(root: str = INPUT) -> str | None:
+    """Find an attached corpus dataset under /kaggle/input.
+
+    Uploading the corpus once as a private Kaggle Dataset removes the 2 GB Drive
+    download (and its rate limits) from every future session. Accepts either an
+    extracted folder or a zip.
+    """
+    for directory, dirs, files in os.walk(root):
+        if "manifest.json" in files and "shards" in dirs:
+            return directory
+    for directory, _, files in os.walk(root):
+        for name in files:
+            if not name.lower().endswith(".zip"):
+                continue
+            target = os.path.join(WORK, "corpus_from_zip")
+            try:
+                shutil.unpack_archive(os.path.join(directory, name), target)
+            except Exception as error:  # noqa: BLE001
+                log(f"could not extract {name}: {error!r}")
+                continue
+            for inside, dirs, files in os.walk(target):
+                if "manifest.json" in files and "shards" in dirs:
+                    return inside
+    return None
 
 
 def _place(name: str) -> str | None:
@@ -434,8 +461,14 @@ def package() -> None:
 
 
 def main() -> None:
+    global CORPUS
     try:
-        download_corpus()
+        attached = locate_corpus_input()
+        if attached:
+            CORPUS = attached
+            log(f"using attached corpus dataset at {CORPUS}")
+        else:
+            download_corpus()
         verify_corpus()
         preflight()
         plan = plan_budget(gate())
