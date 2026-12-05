@@ -12,6 +12,9 @@ import re
 import subprocess
 import sys
 
+# ``python kaggle/gpu_check.py`` puts kaggle/ on sys.path, not the repo root.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 ROOT = "/kaggle/working"
 REPO = os.path.join(ROOT, "rapport-decision")
 CORPUS = os.path.join(ROOT, "bench_corpus")
@@ -96,9 +99,24 @@ def bench(mode: str, seq: int, steps: int, batch: int) -> dict:
 
 
 def main() -> None:
+    report: dict = {"stage": "start"}
+    try:
+        run(report)
+    except Exception as error:  # noqa: BLE001 - a failed gate must still leave a report
+        import traceback
+
+        report["error"] = repr(error)
+        report["traceback"] = traceback.format_exc()[-2000:]
+        with open(OUT, "w") as handle:
+            json.dump(report, handle, indent=2)
+        print(report["traceback"], flush=True)
+        raise SystemExit(1) from error
+
+
+def run(report: dict) -> None:
     import torch
 
-    report: dict = {"torch": torch.__version__, "cuda": torch.cuda.is_available()}
+    report.update({"torch": torch.__version__, "cuda": torch.cuda.is_available()})
     if torch.cuda.is_available():
         report["device_count"] = torch.cuda.device_count()
         report["devices"] = [
@@ -111,6 +129,8 @@ def main() -> None:
     else:
         report["device_count"] = 0
     print(json.dumps(report, indent=2), flush=True)
+    with open(OUT, "w") as handle:
+        json.dump(report, handle, indent=2)
     tokens = make_corpus()
     print(f"[gate] synthetic corpus tokens={tokens}", flush=True)
 
