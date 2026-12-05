@@ -52,6 +52,11 @@ DRIVE_FOLDERS = {
 # Kaggle allows 12 h; an interactive session can be shorter, so the launcher can
 # pass RAPPORT_SESSION_LIMIT (e.g. 32400 for a 9 h interactive window).
 SESSION_LIMIT = int(os.environ.get("RAPPORT_SESSION_LIMIT", "43200"))
+# Planning knobs: a resumed run must keep the original schedule (same total
+# steps), and the gate rate is optimistic, so a safety factor is applied.
+RESUME_PATH = os.environ.get("RAPPORT_RESUME", "")
+TOKENS_TARGET = int(os.environ.get("RAPPORT_TOKENS_TARGET", "1000000000"))
+SPEED_FACTOR = float(os.environ.get("RAPPORT_SPEED_FACTOR", "0.8"))
 MARGIN = 1_800  # leave time to package and finish cleanly
 
 STATE: dict = {"stage": "start", "started": time.time()}
@@ -200,6 +205,24 @@ def download_corpus() -> None:
     log("corpus download complete")
 
 
+def localize_corpus(path: str) -> str:
+    """Copy the corpus off /kaggle/input before training.
+
+    Random memmap reads against the read-only dataset mount are much slower than
+    local disk; a 2 GB copy takes ~30 s and removed the 3x throughput gap seen
+    between a local benchmark and the real run.
+    """
+    if not path.startswith("/kaggle/input"):
+        return path
+    target = os.path.join(WORK, "corpus_local")
+    if os.path.isfile(os.path.join(target, "manifest.json")):
+        return target
+    log("copying corpus from /kaggle/input to local disk")
+    shutil.copytree(path, target)
+    log(f"local corpus at {target}")
+    return target
+
+
 def verify_corpus() -> None:
     STATE["stage"] = "verify"
     write_summary()
@@ -336,13 +359,16 @@ def plan_budget(gate_result: dict) -> dict:
     r1024 = max(1, int((r512 * r2048) ** 0.5))
     weights = {512: 0.35, 1024: 0.25, 2048: 0.40}
     blended = 1.0 / sum(weights[s] / {512: r512, 1024: r1024, 2048: r2048}[s] for s in weights)
+    blended *= SPEED_FACTOR
     elapsed = time.time() - STATE["started"]
     usable = max(3600.0, SESSION_LIMIT - elapsed - MARGIN)
     world = 2 if use_ddp else 1
     batch, accum = (12, 3) if use_ddp else (24, 3)
     avg_seq = 0.75 * (0.35 * 512 + 0.25 * 1024 + 0.40 * 2048) + 0.25 * 2048
     tokens_per_step = batch * accum * world * avg_seq
-    budget_tokens = min(1_000_000_000, int(blended * usable))
+    budget_tokens = (
+        TOKENS_TARGET if RESUME_PATH else min(TOKENS_TARGET, int(blended * usable))
+    )
     steps = max(1, int(budget_tokens / tokens_per_step))
     plan = {
         "world": world,
@@ -355,6 +381,8 @@ def plan_budget(gate_result: dict) -> dict:
         "budget_tokens": budget_tokens,
         "steps": steps,
         "eta_hours": round(steps * tokens_per_step / blended / 3600, 2),
+        "resume": RESUME_PATH or None,
+        "speed_factor": SPEED_FACTOR,
     }
     STATE["plan"] = plan
     write_summary()
@@ -396,6 +424,8 @@ def train(plan: dict) -> int:
         "25",
     ]
     os.makedirs(CKPT, exist_ok=True)
+    if RESUME_PATH:
+        cmd.extend(["--resume", RESUME_PATH])
     if plan["world"] == 2:
         argv = [
             sys.executable,
@@ -467,8 +497,8 @@ def main() -> None:
     try:
         attached = os.environ.get("RAPPORT_CORPUS_DIR") or locate_corpus_input()
         if attached:
-            CORPUS = attached
-            log(f"using attached corpus at {CORPUS}")
+            CORPUS = localize_corpus(attached)
+            log(f"using corpus at {CORPUS}")
         else:
             log("no attached corpus found; falling back to the Drive download")
             download_corpus()
