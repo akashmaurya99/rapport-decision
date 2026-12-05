@@ -233,6 +233,96 @@ class LazyRowSource:
         raise NotImplementedError("layout source does not provide dev batches")
 
 
+class SelfSupLayoutSource:
+    """SFT-layout rows built from the token stream, with no external data.
+
+    The raw stream has no decision structure. For a small share of micro-batches
+    this builds a real choice row: take a window, cut it, and ask which of four
+    continuations actually follows the context (one true, three from other
+    windows). It is passed through ``collate`` so the layout, block ids and
+    ``[DEC]`` slots are exactly the ones SFT uses. Self-supervised, no labels
+    invented, no safety data.
+    """
+
+    def __init__(self, corpus, tokenizer: V2Tokenizer, seed: int = 13) -> None:
+        self.corpus = corpus
+        self.tokenizer = tokenizer
+        self.dev_seq = 0
+        self.stats = {"source": "layout-selfsup", "window": "context + 4 continuations"}
+
+    def _window(self, seq: int, generator: torch.Generator) -> np.ndarray:
+        total = self.corpus.window_count(seq)
+        window_id = int(torch.randint(0, total, (1,), generator=generator))
+        arrays = self.corpus.batch([window_id], seq)
+        ids = arrays["input_ids"][0]
+        mask = arrays["attention_mask"][0] == 1
+        return np.asarray(ids[mask])
+
+    def _row(self, seq: int, generator: torch.Generator) -> dict[str, Any]:
+        # Bounded loops: decoded random segments can strip to empty or repeat,
+        # and an unbounded "find four unique options" loop can spin forever.
+        for _ in range(6):
+            base = self._window(seq, generator)
+            cut = max(16, base.size // 2)
+            option_length = max(8, (base.size - cut) // 4)
+            context = base[:cut]
+            options: list[str] = []
+            for _attempt in range(12):
+                if not options:
+                    candidate = base[cut : cut + option_length]
+                else:
+                    other = self._window(seq, generator)
+                    candidate = other[cut : cut + option_length]
+                if candidate.size == 0:
+                    continue
+                text = self.tokenizer.decode(np.asarray(candidate).tolist()).strip()
+                if text and text not in options:
+                    options.append(text)
+                if len(options) == 4:
+                    break
+            if len(options) >= 2:
+                break
+        else:
+            raise RuntimeError("could not build a layout row with two distinct options")
+
+        rng = np.random.default_rng(int(torch.randint(0, 2**31 - 1, (1,), generator=generator)))
+        order = rng.permutation(len(options))
+        shuffled = [options[i] for i in order]
+        gold = int(np.where(order == 0)[0][0])
+        state = self.tokenizer.decode(np.asarray(context).tolist())
+        return {
+            "id": f"selfsup-{int(torch.randint(0, 2**31 - 1, (1,), generator=generator))}",
+            "family": "choice",
+            "goal": "Select the continuation that follows the passage.",
+            "state": state,
+            "options": shuffled,
+            "labels": {"gold": gold},
+            "source": "rapport-selfsup-layout",
+            "license": "project-generated",
+            "group": "selfsup",
+            "split": "train",
+        }
+
+    def sample(
+        self,
+        batch: int,
+        seq: int,
+        generator: torch.Generator,
+        split: str = "train",
+    ) -> dict[str, torch.Tensor]:
+        from src.v2.data import collate
+
+        rows = [self._row(seq, generator) for _ in range(batch)]
+        collated = collate(rows, self.tokenizer, max_len=seq)
+        return {
+            key: collated[key]
+            for key in ("input_ids", "attention_mask", "position_ids", "block_ids")
+        }
+
+    def dev_batch(self, index: int, batch: int, seq: int) -> dict[str, torch.Tensor]:
+        raise NotImplementedError("layout source does not provide dev batches")
+
+
 class ShardBatchSource:
     """Packed training windows and whole-document dev batches."""
 
@@ -519,6 +609,11 @@ def main() -> None:
     )
     parser.add_argument("--layout-frac", type=float, default=0.0)
     parser.add_argument(
+        "--layout-selfsup",
+        action="store_true",
+        help="build layout rows from the corpus itself (no SFT parquet needed)",
+    )
+    parser.add_argument(
         "--layout-rows",
         type=int,
         default=20000,
@@ -596,8 +691,17 @@ def main() -> None:
         source = RowBatchSource(rows, tokenizer, args.seq, args.seed)
         seq_plan = [(args.seq, 1.0)]
         max_seq = avg_seq = args.seq
-    layout_source: LazyRowSource | None = None
-    if args.layout_data and args.layout_frac > 0:
+    layout_source: LazyRowSource | SelfSupLayoutSource | None = None
+    if args.layout_frac > 0 and not args.layout_data and args.layout_selfsup:
+        if not isinstance(source, ShardBatchSource):
+            raise SystemExit("--layout-selfsup needs --tokens-dir")
+        layout_source = SelfSupLayoutSource(source.corpus, tokenizer)
+        if is_main:
+            print(
+                f"[pretrain] layout mix={args.layout_frac:.1%} (self-supervised, "
+                f"{layout_source.stats})"
+            )
+    elif args.layout_data and args.layout_frac > 0:
         layout_rows = read_rows(args.layout_data)
         if not layout_rows:
             raise SystemExit(f"no rows at {args.layout_data}")
@@ -911,7 +1015,12 @@ def main() -> None:
                 if is_main:
                     save_json(
                         os.path.join(os.path.dirname(args.out), "pretrain_metrics.json"),
-                        {"step": global_step, "dev_loss": dev, "seq_plan": seq_plan, "world_size": world},
+                        {
+                            "step": global_step,
+                            "dev_loss": dev,
+                            "seq_plan": seq_plan,
+                            "world_size": world,
+                        },
                     )
                     if dev < best_dev:
                         best_dev = dev

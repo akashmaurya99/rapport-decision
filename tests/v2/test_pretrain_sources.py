@@ -129,3 +129,28 @@ def test_tokenizer_rejects_non_contiguous_special_ids(tokenizer):
 
     with pytest.raises(ValueError, match="contiguous"):
         V2Tokenizer(Fake(broken))
+
+
+def test_selfsup_layout_source_builds_a_real_decision_layout(tmp_path, tokenizer):
+    import numpy as np
+
+    from scripts.v2.pretrain_mlm import SelfSupLayoutSource
+    from src.v2.tokens_corpus import TokenCorpus
+
+    rng = np.random.default_rng(0)
+    docs = [rng.integers(16, 16000, size=900, dtype=np.uint16) for _ in range(40)]
+    make_corpus(tmp_path, docs)
+    corpus = TokenCorpus(str(tmp_path), dev_permille=200)
+    source = SelfSupLayoutSource(corpus, tokenizer)
+    batch = source.sample(2, 128, torch.Generator().manual_seed(0))
+
+    # collate pads to the longest encoded row, which can be shorter than the budget
+    assert batch["input_ids"].shape[0] == 2
+    assert 0 < batch["input_ids"].shape[1] <= 128
+    assert 0 in batch["block_ids"][0].tolist()  # the SFT header block
+    tokens = batch["input_ids"][0].tolist()
+    assert tokenizer.dec_id in tokens and tokenizer.opt_id in tokens
+    # The true continuation plus three others, all distinct, with a valid gold.
+    row = source._row(128, torch.Generator().manual_seed(1))
+    assert len(row["options"]) == 4 and len(set(row["options"])) == 4
+    assert 0 <= row["labels"]["gold"] < 4
