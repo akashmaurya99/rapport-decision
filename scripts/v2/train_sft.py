@@ -339,13 +339,11 @@ def main() -> None:
     # heads of other families must be tolerated on every step.
     net = model
     if args.ddp and world > 1:
-        # ``find_unused_parameters`` is required (one family per batch leaves the
-        # other heads without gradients). ``gradient_as_bucket_view`` is not
-        # compatible with it on current torch, and it failed at construction.
+        # Same configuration as the pretraining DDP, which is proven to work:
+        # every parameter is in the graph (the auxiliary zero term guarantees the
+        # three heads), so find_unused_parameters is not needed.
         net = torch.nn.parallel.DistributedDataParallel(
-            model,
-            device_ids=[local_rank] if device.type == "cuda" else None,
-            find_unused_parameters=True,
+            model, device_ids=[local_rank] if device.type == "cuda" else None
         )
         if is_main:
             print(f"[sft] DDP world_size={world} local_rank={local_rank}")
@@ -490,7 +488,18 @@ def main() -> None:
                 batch["block_ids"],
             )
             loss, components = total_loss(family, output, batch["labels"], pos_weight=pos_weight)
-            loss = loss / args.accum
+            # DDP must see every parameter in the graph, or it needs
+            # find_unused_parameters=True -- which is what made the 2-GPU run
+            # fragile. One family per batch leaves the other two heads unused, so
+            # add them with a zero coefficient: the value is unchanged and their
+            # gradient is zero, but DDP marks them ready (same as pretraining,
+            # which runs find_unused_parameters=False successfully).
+            aux = 0.0 * (
+                model.choice_head.weight.sum()
+                + model.score_head.weight.sum()
+                + model.binary_head.weight.sum()
+            )
+            loss = (loss + aux) / args.accum
         if scaler is not None:
             scaler.scale(loss).backward()
         else:

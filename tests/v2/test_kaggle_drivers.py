@@ -123,10 +123,13 @@ def test_sft_driver_builds_a_two_gpu_checkpointed_command():
         python="py", sft_dir="/d", tokenizer="/t", checkpoint="/c", out="/o",
         epochs=3, accum=4, eval_every=1000, grad_checkpoint=False, scoring_batch=8,
     )
-    two = driver.build_train_command(world=2, per_rank=8, **common)
+    two = driver.build_train_command(
+        world=2, per_rank=8, log_dir="/logs", **common
+    )
     joined = " ".join(two)
     assert "torch.distributed.run" in joined
     assert "--nproc_per_node=2" in joined and "--ddp" in two
+    assert "--tee 3" in joined and "--log-dir /logs" in joined
     # DDP + checkpointing + find_unused_parameters conflicts, so the 2-GPU
     # command must NOT enable checkpointing; batch 8/rank fits without it.
     assert "--grad-checkpoint" not in two

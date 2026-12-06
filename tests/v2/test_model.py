@@ -175,3 +175,37 @@ def test_gradient_checkpointing_matches_and_keeps_grads(tokenizer):
     # every parameter that received a gradient without checkpointing must still
     # receive one with it (a choice batch leaves the other heads unused)
     assert plain_grads and plain_grads <= checkpoint_grads
+
+
+def test_unused_heads_receive_zero_gradients(tokenizer):
+    # Why: DDP without find_unused_parameters requires every parameter in the
+    # graph. A choice batch never touches score_head/binary_head, so train_sft
+    # adds them with a zero coefficient; they must end up with a grad tensor.
+    import torch
+
+    from src.v2.data import collate
+    from src.v2.losses import total_loss
+    from tests.v2.conftest import choice_row, small_config
+
+    config = small_config(tokenizer)
+    model = RapportV2(config)
+    batch = collate([choice_row()], tokenizer, max_len=config.max_len)
+    output = model(
+        batch["input_ids"],
+        batch["attention_mask"],
+        batch["dec_positions"],
+        batch["option_mask"],
+        batch["family_ids"],
+        batch["position_ids"],
+        batch["block_ids"],
+    )
+    loss, _ = total_loss("choice", output, batch["labels"])
+    aux = 0.0 * (
+        model.choice_head.weight.sum()
+        + model.score_head.weight.sum()
+        + model.binary_head.weight.sum()
+    )
+    (loss + aux).backward()
+    assert model.score_head.weight.grad is not None
+    assert model.binary_head.weight.grad is not None
+    assert torch.count_nonzero(model.score_head.weight.grad) == 0

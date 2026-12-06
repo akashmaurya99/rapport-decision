@@ -237,6 +237,7 @@ def build_train_command(
     eval_every: int,
     grad_checkpoint: bool,
     scoring_batch: int,
+    log_dir: str | None = None,
 ) -> list[str]:
     """Build the SFT argv. Pure so a test can prove DDP/checkpointing are on.
 
@@ -273,17 +274,36 @@ def build_train_command(
     if scoring_batch:
         common.extend(["--scoring-batch", str(scoring_batch)])
     if world > 1:
+        launcher = [python, "-m", "torch.distributed.run", "--standalone"]
+        if log_dir:
+            # Per-rank stdout/stderr files: torchrun otherwise swallows the real
+            # traceback and only prints "ChildFailedError".
+            launcher.extend(["--tee", "3", "--log-dir", log_dir])
         return [
-            python,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
+            *launcher,
             f"--nproc_per_node={world}",
             "scripts/v2/train_sft.py",
             "--ddp",
             *common,
         ]
     return [python, "-m", "scripts.v2.train_sft", *common]
+
+
+def read_ddp_logs(log_dir: str, limit: int = 4000) -> str:
+    """Concatenate the per-rank launcher logs so a failure shows the traceback."""
+    chunks: list[str] = []
+    if not os.path.isdir(log_dir):
+        return "(no per-rank logs)"
+    for name in sorted(os.listdir(log_dir)):
+        path = os.path.join(log_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            text = open(path, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        chunks.append(f"== {name} ==\n{text[-limit:]}")
+    return "\n".join(chunks)[: 3 * limit] or "(empty logs)"
 
 
 def main() -> None:
@@ -331,6 +351,7 @@ def main() -> None:
             # 8/GPU the scoring peak is ~10 GB, so DDP does not need it.
             grad_checkpoint=(world == 1),
             scoring_batch=int(os.environ.get("RAPPORT_SFT_SCORING_BATCH", "8")),
+            log_dir=os.path.join(WORK, "ddp_logs") if world > 1 else None,
         )
         env = {
             **os.environ,
@@ -348,8 +369,7 @@ def main() -> None:
         # GPU with checkpointing, which is known to fit. Log it loudly.
         if proc.returncode != 0 and world > 1 and time.time() - started_train < 300:
             log("DDP launch failed quickly; falling back to one GPU with checkpointing")
-            log(f"ddp stdout tail:\n{(proc.stdout or '')[-3000:]}")
-            log(f"ddp stderr tail:\n{(proc.stderr or '')[-3000:]}")
+            log(f"ddp rank logs:\n{read_ddp_logs(os.path.join(WORK, 'ddp_logs'))}")
             shutil.rmtree(os.path.join(RUN, "sft"), ignore_errors=True)
             argv = build_train_command(
                 python=sys.executable,
