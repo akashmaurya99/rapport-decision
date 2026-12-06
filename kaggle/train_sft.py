@@ -34,6 +34,34 @@ INPUT_FOLDER_ID = "1mTKrGz-yqHUzmjBAKuhLIFbuc-wNAowT"  # corpus input/ (tokenize
 
 STATE: dict = {"started": time.time(), "stage": "start"}
 
+# A stale checkout silently OOMed twice: the run must prove it has the fixes.
+REQUIRED_MARKERS = {
+    "src/v2/model.py": "gradient_checkpointing",
+    "scripts/v2/train_sft.py": "--grad-checkpoint",
+    "src/v2/data.py": "batch_sizes",
+}
+
+
+def verify_code() -> dict:
+    missing = []
+    for relative, marker in REQUIRED_MARKERS.items():
+        path = os.path.join(REPO, relative)
+        if not os.path.isfile(path) or marker not in open(path, encoding="utf-8").read():
+            missing.append(f"{relative}:{marker}")
+    if missing:
+        raise RuntimeError(
+            "stale checkout, missing " + ", ".join(missing) + "; run git reset --hard origin/main"
+        )
+    commit = subprocess.run(
+        ["git", "-C", REPO, "rev-parse", "--short", "HEAD"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    return {
+        "commit": commit,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
+    }
+
 
 def log(message: str) -> None:
     line = f"[sft] {message}"
@@ -192,8 +220,11 @@ def rebuild_sft() -> str:
 def main() -> None:
     os.makedirs(RUN, exist_ok=True)
     try:
-        STATE["stage"] = "locate"
+        STATE["stage"] = "verify"
         write_summary()
+        info = verify_code()
+        STATE["code"] = info
+        log(f"code verified: {info}")
         checkpoint = ensure_pretrained()
         sft_dir = find_sft_dir() or rebuild_sft()
         tokenizer = ensure_tokenizer(sft_dir)
