@@ -62,6 +62,69 @@ POLICY: dict[str, FamilyPolicy] = {
 }
 
 
+# Status thresholds are applied to the held-out **test** report, never to dev.
+# A head is "supported" only when its task is clearly above chance and stable
+# enough for human-in-the-loop use; everything else stays experimental.
+STATUS_RULES: dict[str, tuple[str, float]] = {
+    "probability": ("accuracy", 0.75),
+    "abstention": ("accuracy", 0.75),
+    "preference": ("accuracy", 0.60),
+    "choice": ("normalized_accuracy", 0.15),
+    "scoring": ("pairwise", 0.55),
+    "risk": ("macro_f1", 0.30),
+}
+
+
+def derive_policy(report: dict) -> dict[str, FamilyPolicy]:
+    """Build the shipped policy from a held-out evaluation report.
+
+    The static ``POLICY`` table above describes the v2.1 run and must not be used
+    for a newly trained model: shipping it made a valid v3 probability head look
+    "withheld". Reasons quote the measured metric, so the bundle cannot claim a
+    number the report does not contain.
+    """
+    derived: dict[str, FamilyPolicy] = {}
+    for family in FAMILIES:
+        metrics = report.get(family)
+        if not isinstance(metrics, dict):
+            derived[family] = FamilyPolicy(
+                "experimental", "Not evaluated in this report.", "n/a"
+            )
+            continue
+        metric, threshold = STATUS_RULES[family]
+        value = metrics.get(metric)
+        if not isinstance(value, (int, float)):
+            derived[family] = FamilyPolicy(
+                "experimental", f"No {metric} in the report.", "n/a"
+            )
+            continue
+        value = float(value)
+        status = "supported" if value >= threshold else "experimental"
+        if family == "risk":
+            auroc = metrics.get("auroc_macro")
+            detail = f"AUROC {auroc:.3f}, macro-F1 {value:.3f}" if isinstance(auroc, (int, float)) else f"macro-F1 {value:.3f}"
+            reason = f"{detail}; never use as a safety gate." if status == "experimental" else f"{detail}; use with review only."
+            derived[family] = FamilyPolicy(status, reason, f"macro-F1 {value:.3f}")
+            continue
+        if family == "scoring":
+            reason = (
+                f"Pairwise {value:.3f} on the held-out test split; "
+                + ("ranking is usable with review." if status == "supported" else "weak ordering, do not rank automatically.")
+            )
+        elif family == "choice":
+            reason = (
+                f"Accuracy {value:.3f} above a 4-way chance of 0.25; "
+                + ("usable with review." if status == "supported" else "not reliable for automation.")
+            )
+        else:
+            reason = (
+                f"{value:.3f} accuracy on the held-out test split"
+                + ("." if status == "supported" else "; not reliable enough to automate.")
+            )
+        derived[family] = FamilyPolicy(status, reason, f"{metric} {value:.3f}")
+    return derived
+
+
 def family_policy(family: str) -> FamilyPolicy:
     if family not in FAMILIES:
         raise KeyError(f"unknown family {family!r}")

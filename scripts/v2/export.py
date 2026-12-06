@@ -15,6 +15,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -56,6 +57,11 @@ def main() -> None:
     parser.add_argument("--tokenizer", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--calibration", default="")
+    parser.add_argument(
+        "--report",
+        default="",
+        help="evaluation report.json; derives policy.json from the held-out numbers",
+    )
     args = parser.parse_args()
 
     payload = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -71,6 +77,20 @@ def main() -> None:
     predictor = Predictor(model, tokenizer, config, device="cpu", calibration=calibration)
     path = predictor.save_bundle(args.out)
     (path / "README.md").write_text(README)
+    if args.report:
+        from src.v2.policy import derive_policy
+
+        report = json.loads(open(args.report).read())
+        policy = {
+            family: {
+                "status": item.status,
+                "reason": item.reason,
+                "test_metric": item.test_metric,
+            }
+            for family, item in derive_policy(report).items()
+        }
+        (path / "policy.json").write_text(json.dumps(policy, indent=2))
+        print(f"[export] policy derived from {args.report}")
     write_checksums(path)
     print(f"[export] bundle -> {path} (SHA256SUMS written)")
     print(f"[export] params={model.parameter_count()}")
