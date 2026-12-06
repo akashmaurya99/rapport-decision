@@ -150,3 +150,17 @@ def test_family_batcher_reports_the_family_budget_and_buckets_lengths():
         assert item["max_len"] == FAMILY_MAX_LEN["choice"]
         batch_lengths = [len(row["state"].split()) for row in item["rows"]]
         assert max(batch_lengths) - min(batch_lengths) <= bucket_span
+
+
+def test_family_batcher_supports_per_family_batch_sizes():
+    rows = {
+        "choice": [choice_row() for _ in range(9)],
+        "scoring": [scoring_row() for _ in range(9)],
+    }
+    batcher = FamilyBatcher(rows, batch_size=4, seed=3, batch_sizes={"scoring": 2})
+    counts = batcher._counts()
+    # choice: ceil(9/4)=3 ; scoring: ceil(9/2)=5
+    assert counts == {"choice": 3, "scoring": 5}
+    epoch = list(batcher.epoch())
+    sizes = {item["family"]: len(item["rows"]) for item in epoch}
+    assert sizes["scoring"] == 2

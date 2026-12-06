@@ -878,8 +878,7 @@ def main() -> None:
     # A resumed run is already past the gate threshold, so it must not overwrite
     # the original <out>-gate.pt with a late copy.
     gate_saved = bool(
-        args.gate_tokens > 0
-        and start_step * tokens_per_step * world >= args.gate_tokens
+        args.gate_tokens > 0 and start_step * tokens_per_step * world >= args.gate_tokens
     )
     seq_weights = torch.tensor([weight for _, weight in seq_plan], dtype=torch.float)
 

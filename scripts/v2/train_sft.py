@@ -99,6 +99,8 @@ def _stream_fingerprint(
         "max_len_override": args.max_len,
         "world": world,
         "global_batch": args.batch * world,
+        "scoring_batch": getattr(args, "scoring_batch", 0),
+        "grad_checkpoint": getattr(args, "grad_checkpoint", False),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -192,6 +194,17 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--accum", type=int, default=4)
+    parser.add_argument(
+        "--scoring-batch",
+        type=int,
+        default=0,
+        help="per-family override; scoring rows are padded to 2048 and set the memory peak",
+    )
+    parser.add_argument(
+        "--grad-checkpoint",
+        action="store_true",
+        help="recompute block activations instead of storing them (large memory cut)",
+    )
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--head-lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=0.01)
@@ -268,6 +281,10 @@ def main() -> None:
             f"amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}"
         )
     model = RapportV2(config).to(device)
+    if args.grad_checkpoint:
+        model.enable_gradient_checkpointing(True)
+        if is_main:
+            print("[sft] gradient checkpointing enabled")
 
     if args.init:
         if not os.path.isfile(args.init):
@@ -341,19 +358,26 @@ def main() -> None:
             weights[key.strip()] = float(value)
         if is_main:
             print(f"[sft] family weights: {weights}")
+    batch_sizes = {"scoring": args.scoring_batch} if args.scoring_batch else None
     batcher = FamilyBatcher(
-        train_by_family, args.batch, seed=args.seed + 100_003 * rank, weights=weights
+        train_by_family,
+        args.batch,
+        seed=args.seed + 100_003 * rank,
+        weights=weights,
+        batch_sizes=batch_sizes,
     )
+    per_family_batch = {
+        family: (batch_sizes or {}).get(family, args.batch) for family in train_by_family
+    }
     # One optimizer step consumes accum micro-batches on every rank, i.e.
     # accum * batch * world rows. steps_per_epoch must therefore use the global
     # batch, or a 2-GPU run silently trains world_size times more epochs.
     steps_per_epoch = sum(
-        math.ceil(len(rows) / global_batch) for rows in train_by_family.values()
+        math.ceil(len(rows) / (per_family_batch[family] * world))
+        for family, rows in train_by_family.items()
     )
     total_steps = max(1, steps_per_epoch * args.epochs // args.accum)
-    fingerprint = _stream_fingerprint(
-        args, steps_per_epoch, train_by_family, config, world
-    )
+    fingerprint = _stream_fingerprint(args, steps_per_epoch, train_by_family, config, world)
     if is_main:
         print(
             f"[sft] device={device} world={world} batch/rank={args.batch} "

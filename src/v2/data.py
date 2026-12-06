@@ -456,6 +456,7 @@ class FamilyBatcher:
         seed: int = 13,
         weights: Mapping[str, float] | None = None,
         bucket_factor: int = 8,
+        batch_sizes: Mapping[str, int] | None = None,
     ) -> None:
         self._rows = {k: list(v) for k, v in rows_by_family.items() if v}
         if not self._rows:
@@ -463,6 +464,11 @@ class FamilyBatcher:
         self.batch_size = int(batch_size)
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        # A 2048-token scoring batch is the memory peak; families may override it.
+        self._batch = {
+            family: max(1, int((batch_sizes or {}).get(family, self.batch_size)))
+            for family in self._rows
+        }
         self.bucket_size = max(self.batch_size, self.batch_size * max(1, int(bucket_factor)))
         self._rng = random.Random(seed)
         self._epoch = 0
@@ -515,7 +521,7 @@ class FamilyBatcher:
             weight = self._weights[family]
             if weight <= 0:
                 continue
-            natural = max(1, math.ceil(len(rows) / self.batch_size))
+            natural = max(1, math.ceil(len(rows) / self._batch[family]))
             counts[family] = max(1, round(natural * weight))
         return counts
 
@@ -531,7 +537,7 @@ class FamilyBatcher:
         for family in self._plan():
             yield {
                 "family": family,
-                "rows": self._draw(family, self.batch_size),
+                "rows": self._draw(family, self._batch[family]),
                 "max_len": family_max_len(family),
             }
         self._epoch += 1

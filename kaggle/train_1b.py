@@ -366,9 +366,7 @@ def plan_budget(gate_result: dict) -> dict:
     batch, accum = (12, 3) if use_ddp else (24, 3)
     avg_seq = 0.75 * (0.35 * 512 + 0.25 * 1024 + 0.40 * 2048) + 0.25 * 2048
     tokens_per_step = batch * accum * world * avg_seq
-    budget_tokens = (
-        TOKENS_TARGET if RESUME_PATH else min(TOKENS_TARGET, int(blended * usable))
-    )
+    budget_tokens = TOKENS_TARGET if RESUME_PATH else min(TOKENS_TARGET, int(blended * usable))
     steps = max(1, int(budget_tokens / tokens_per_step))
     plan = {
         "world": world,

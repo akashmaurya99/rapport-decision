@@ -161,6 +161,10 @@ class Block(nn.Module):
         self.attn = Attention(config)
         self.norm_ffn = RMSNorm(config.d_model)
         self.ffn = SwiGLU(config)
+        # Recomputed instead of stored when enabled. SFT batches a 2048-token
+        # scoring row; without this, activations scale with B*T and a 15 GB card
+        # cannot hold batch 16. Checkpointing bounds memory to one block.
+        self.gradient_checkpointing = False
 
     def forward(
         self,
@@ -169,6 +173,18 @@ class Block(nn.Module):
         position_ids: Tensor | None,
         block_ids: Tensor | None,
     ) -> Tensor:
+        if self.gradient_checkpointing and self.training:
+            from torch.utils.checkpoint import checkpoint
+
+            def attn_fn(hidden: Tensor) -> Tensor:
+                return self.attn(self.norm_attn(hidden), attention_mask, position_ids, block_ids)
+
+            def ffn_fn(hidden: Tensor) -> Tensor:
+                return self.ffn(self.norm_ffn(hidden))
+
+            x = x + checkpoint(attn_fn, x, use_reentrant=False)
+            x = x + checkpoint(ffn_fn, x, use_reentrant=False)
+            return x
         x = x + self.attn(self.norm_attn(x), attention_mask, position_ids, block_ids)
         x = x + self.ffn(self.norm_ffn(x))
         return x
@@ -232,6 +248,16 @@ class RapportV2(nn.Module):
         self.dropout = nn.Dropout(cfg.dropout)
         self.apply(self._init_weights)
         self._scale_residuals()
+
+    def enable_gradient_checkpointing(self, enabled: bool = True) -> None:
+        """Trade ~30% speed for a large cut in activation memory.
+
+        Required for SFT: a scored document can be 2048 tokens, so a batch of 16
+        stores too many activations for a 15 GB T4. With checkpointing memory is
+        bounded by one block instead of the whole stack.
+        """
+        for block in self.blocks:
+            block.gradient_checkpointing = enabled
 
     # -- init ----------------------------------------------------------------
 

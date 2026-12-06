@@ -137,3 +137,41 @@ def test_parameter_count_is_reported(tokenizer):
     model = RapportV2(config)
     assert model.parameter_count() > 0
     assert config.parameter_estimate() > 0
+
+
+def test_gradient_checkpointing_matches_and_keeps_grads(tokenizer):
+    import torch
+
+    from src.v2.data import collate
+    from tests.v2.conftest import choice_row, small_config
+
+    config = small_config(tokenizer)
+    model = RapportV2(config)
+    batch = collate([choice_row()], tokenizer, max_len=config.max_len)
+
+    def run(enable: bool) -> float:
+        model.zero_grad(set_to_none=True)
+        model.train()
+        model.enable_gradient_checkpointing(enable)
+        torch.manual_seed(0)
+        out = model(
+            batch["input_ids"],
+            batch["attention_mask"],
+            batch["dec_positions"],
+            batch["option_mask"],
+            batch["family_ids"],
+            batch["position_ids"],
+            batch["block_ids"],
+        )
+        loss = out.choice_logits.float().sum()
+        loss.backward()
+        return float(loss.detach())
+
+    plain = run(False)
+    plain_grads = {name for name, p in model.named_parameters() if p.grad is not None}
+    with_checkpoint = run(True)
+    checkpoint_grads = {name for name, p in model.named_parameters() if p.grad is not None}
+    assert abs(plain - with_checkpoint) < 1e-3
+    # every parameter that received a gradient without checkpointing must still
+    # receive one with it (a choice batch leaves the other heads unused)
+    assert plain_grads and plain_grads <= checkpoint_grads
