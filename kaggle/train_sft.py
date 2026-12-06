@@ -75,6 +75,14 @@ def find_sft_dir() -> str | None:
 
 
 def ensure_pretrained() -> str:
+    # Same session as the pretraining run: the checkpoints are already local.
+    for candidate in (
+        os.path.join(WORK, "checkpoints", "pretrain-best.pt"),
+        os.path.join(WORK, "checkpoints", "pretrain.pt"),
+    ):
+        if os.path.isfile(candidate):
+            log(f"pretrained checkpoint (this session): {candidate}")
+            return candidate
     path = find_file("pretrain-best.pt") or find_file("pretrain.pt")
     if path:
         log(f"pretrained checkpoint: {path}")
@@ -100,7 +108,12 @@ def ensure_pretrained() -> str:
 
 
 def ensure_tokenizer(sft_dir: str) -> str:
-    for candidate in (os.path.join(sft_dir, "tokenizer"), os.path.join(WORK, "tokenizer")):
+    for candidate in (
+        os.path.join(sft_dir, "tokenizer"),
+        os.path.join(WORK, "tokenizer"),
+        # the pretraining session copied the corpus here, tokenizer included
+        os.path.join(WORK, "corpus_local", "input", "tokenizer"),
+    ):
         if os.path.isfile(os.path.join(candidate, "tokenizer.json")):
             return candidate
     found = find_file("tokenizer.json", INPUT)
