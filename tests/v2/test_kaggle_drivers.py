@@ -137,3 +137,16 @@ def test_sft_driver_builds_a_two_gpu_checkpointed_command():
     assert one[one.index("--batch") + 1] == "16"
     # checkpointing is required on one GPU too, or 16 x 2048 OOMs again
     assert "--grad-checkpoint" in one
+
+
+def test_sft_driver_run_helper_accepts_env():
+    # A test for the exact failure that stopped the 2-GPU run: the helper was
+    # called with env= but did not accept it.
+    import sys
+
+    driver = _load("train_sft.py")
+    proc = driver.run(
+        [sys.executable, "-c", "import os;print(os.environ.get('RAPPORT_PROBE'))"],
+        env={**os.environ, "RAPPORT_PROBE": "1"},
+    )
+    assert proc.returncode == 0 and proc.stdout.strip() == "1"

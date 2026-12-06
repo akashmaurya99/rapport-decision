@@ -86,9 +86,12 @@ def write_summary() -> None:
 
 
 def run(
-    cmd: list[str], cwd: str | None = None, timeout: int | None = None
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout: int | None = None,
+    env: dict | None = None,
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout)
+    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout, env=env)
 
 
 def find_file(name: str, root: str = INPUT) -> str | None:
@@ -242,17 +245,28 @@ def build_train_command(
     testable.
     """
     common = [
-        "--data-dir", sft_dir,
-        "--tokenizer", tokenizer,
-        "--init", checkpoint,
-        "--out", out,
-        "--epochs", str(epochs),
-        "--batch", str(per_rank),
-        "--accum", str(accum),
-        "--dtype", "float16",
-        "--family-weights", "choice=2.0,scoring=1.5,risk=1.5",
-        "--eval-every", str(eval_every),
-        "--patience", "4",
+        "--data-dir",
+        sft_dir,
+        "--tokenizer",
+        tokenizer,
+        "--init",
+        checkpoint,
+        "--out",
+        out,
+        "--epochs",
+        str(epochs),
+        "--batch",
+        str(per_rank),
+        "--accum",
+        str(accum),
+        "--dtype",
+        "float16",
+        "--family-weights",
+        "choice=2.0,scoring=1.5,risk=1.5",
+        "--eval-every",
+        str(eval_every),
+        "--patience",
+        "4",
     ]
     if grad_checkpoint:
         common.append("--grad-checkpoint")
@@ -260,8 +274,14 @@ def build_train_command(
         common.extend(["--scoring-batch", str(scoring_batch)])
     if world > 1:
         return [
-            python, "-m", "torch.distributed.run", "--standalone",
-            f"--nproc_per_node={world}", "scripts/v2/train_sft.py", "--ddp", *common,
+            python,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc_per_node={world}",
+            "scripts/v2/train_sft.py",
+            "--ddp",
+            *common,
         ]
     return [python, "-m", "scripts.v2.train_sft", *common]
 
@@ -282,6 +302,10 @@ def main() -> None:
 
         STATE["stage"] = "train"
         write_summary()
+        # A checkpoint from a failed run has a different stream fingerprint
+        # (world/batch), which would make train_sft refuse to start.
+        if not os.environ.get("RAPPORT_SFT_RESUME"):
+            shutil.rmtree(os.path.join(RUN, "sft"), ignore_errors=True)
         gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
         STATE["gpus"] = gpus
         if gpus < 1:
