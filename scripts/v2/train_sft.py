@@ -225,6 +225,12 @@ def main() -> None:
     parser.add_argument("--resume", default="auto")
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument(
+        "--smoke-steps",
+        type=int,
+        default=0,
+        help="stop after N optimizer steps (2-rank DDP self-test); no best.pt required",
+    )
+    parser.add_argument(
         "--family-weights",
         default="",
         help='comma list, e.g. "choice=2.0,scoring=1.5,risk=1.5"',
@@ -377,6 +383,9 @@ def main() -> None:
         for family, rows in train_by_family.items()
     )
     total_steps = max(1, steps_per_epoch * args.epochs // args.accum)
+    smoke = args.smoke_steps > 0
+    if smoke:
+        total_steps = min(total_steps, args.smoke_steps)
     fingerprint = _stream_fingerprint(args, steps_per_epoch, train_by_family, config, world)
     if is_main:
         print(
@@ -580,7 +589,7 @@ def main() -> None:
             optimizer.step()
         global_step += 1
 
-    if is_main and not os.path.isfile(best_path):
+    if is_main and not smoke and not os.path.isfile(best_path):
         raise SystemExit("no dev-selected checkpoint was produced; refusing to ship a model")
 
     if args.ddp and world > 1:

@@ -238,6 +238,7 @@ def build_train_command(
     grad_checkpoint: bool,
     scoring_batch: int,
     log_dir: str | None = None,
+    smoke_steps: int = 0,
 ) -> list[str]:
     """Build the SFT argv. Pure so a test can prove DDP/checkpointing are on.
 
@@ -273,6 +274,8 @@ def build_train_command(
         common.append("--grad-checkpoint")
     if scoring_batch:
         common.extend(["--scoring-batch", str(scoring_batch)])
+    if smoke_steps:
+        common.extend(["--smoke-steps", str(smoke_steps)])
     if world > 1:
         launcher = [python, "-m", "torch.distributed.run", "--standalone"]
         if log_dir:
@@ -363,6 +366,54 @@ def main() -> None:
             f"gpus={gpus} world={world} batch/rank={per_rank} "
             f"grad_checkpoint={world == 1} argv={' '.join(argv)}"
         )
+        if world > 1:
+            # 2-step DDP self-test: if this fails, the per-rank launcher logs name
+            # the real exception before any GPU time is spent.
+            probe = build_train_command(
+                python=sys.executable,
+                world=world,
+                sft_dir=sft_dir,
+                tokenizer=tokenizer,
+                checkpoint=checkpoint,
+                out=os.path.join(RUN, "probe"),
+                epochs=1,
+                accum=1,
+                per_rank=2,
+                eval_every=100000,
+                grad_checkpoint=False,
+                scoring_batch=2,
+                log_dir=os.path.join(WORK, "ddp_logs"),
+                smoke_steps=2,
+            )
+            log(f"ddp self-test: {' '.join(probe)}")
+            test = run(probe, cwd=REPO, timeout=900, env=env)
+            shutil.rmtree(os.path.join(RUN, "probe"), ignore_errors=True)
+            if test.returncode != 0:
+                log(f"ddp self-test FAILED:\n{read_ddp_logs(os.path.join(WORK, 'ddp_logs'))}")
+                STATE["ddp_selftest"] = "failed"
+                # Do not abort: run the proven single-GPU path and keep the
+                # diagnosis in the log for the next fix.
+                world = 1
+                per_rank = 16
+                argv = build_train_command(
+                    python=sys.executable,
+                    world=1,
+                    sft_dir=sft_dir,
+                    tokenizer=tokenizer,
+                    checkpoint=checkpoint,
+                    out=os.path.join(RUN, "sft"),
+                    epochs=epochs,
+                    accum=accum,
+                    per_rank=per_rank,
+                    eval_every=eval_every,
+                    grad_checkpoint=True,
+                    scoring_batch=int(os.environ.get("RAPPORT_SFT_SCORING_BATCH", "8")),
+                )
+                log(f"falling back to one GPU: {' '.join(argv)}")
+            else:
+                STATE["ddp_selftest"] = "passed"
+                log("ddp self-test passed")
+
         started_train = time.time()
         proc = run(argv, cwd=REPO, timeout=21600, env=env)
         # If DDP dies immediately, do not leave the user blocked: retry on one
