@@ -511,11 +511,15 @@ def main() -> None:
                 path = os.path.join(RUN, "sft", name)
                 if os.path.isfile(path):
                     zipped.write(path, os.path.join("sft", name))
-            for name in ("dev_metrics.json", "calibration.json"):
-                path = os.path.join(RUN, "report", name)
-                if os.path.isfile(path):
-                    zipped.write(path, os.path.join("report", name))
-            for name in os.listdir(bundle):
+            # every evaluation artefact: test report, OOD report, calibration,
+            # dev metrics. Losing report.json hides the held-out numbers.
+            report_dir = os.path.join(RUN, "report")
+            if os.path.isdir(report_dir):
+                for name in sorted(os.listdir(report_dir)):
+                    path = os.path.join(report_dir, name)
+                    if os.path.isfile(path):
+                        zipped.write(path, os.path.join("report", name))
+            for name in sorted(os.listdir(bundle)):
                 path = os.path.join(bundle, name)
                 if os.path.isfile(path):
                     zipped.write(path, os.path.join("bundle", name))
