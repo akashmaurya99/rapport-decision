@@ -54,7 +54,8 @@ def verify_code() -> dict:
         )
     commit = subprocess.run(
         ["git", "-C", REPO, "rev-parse", "--short", "HEAD"],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     return {
         "commit": commit,
