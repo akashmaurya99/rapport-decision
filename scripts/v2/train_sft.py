@@ -74,6 +74,7 @@ def _stream_fingerprint(
     steps_per_epoch: int,
     train_by_family: dict[str, list[dict[str, Any]]],
     config: V2Config,
+    world: int = 1,
 ) -> str:
     """Identify the exact batch stream a checkpoint was trained on.
 
@@ -96,6 +97,8 @@ def _stream_fingerprint(
         "rows": {family: len(rows) for family, rows in sorted(train_by_family.items())},
         "max_len": config.max_len,
         "max_len_override": args.max_len,
+        "world": world,
+        "global_batch": args.batch * world,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -199,6 +202,11 @@ def main() -> None:
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--device", default="")
+    parser.add_argument(
+        "--ddp",
+        action="store_true",
+        help="distributed data parallel (torchrun --nproc_per_node=N); --batch is per rank",
+    )
     parser.add_argument("--dtype", default="auto", choices=["auto", "bfloat16", "float16", "fp32"])
     parser.add_argument("--no-fused", action="store_true", help="disable fused AdamW")
     parser.add_argument("--resume", default="auto")
@@ -224,6 +232,21 @@ def main() -> None:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = choose_device(args.device or None)
+    rank, world, local_rank = 0, 1, 0
+    if args.ddp and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        import torch.distributed as dist
+
+        backend = "nccl" if device.type == "cuda" else "gloo"
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", "29612")
+        dist.init_process_group(backend=backend)
+        rank, world = dist.get_rank(), dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        if device.type == "cuda":
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+    is_main = rank == 0
+    global_batch = args.batch * world
     tokenizer = V2Tokenizer.load(args.tokenizer)
     train_rows = read_rows(os.path.join(args.data_dir, "train.parquet"))
     dev_rows = read_rows(os.path.join(args.data_dir, "dev.parquet"))
@@ -231,17 +254,19 @@ def main() -> None:
         raise SystemExit("train/dev parquet missing; build the corpus first")
     train_by_family = group_by_family(train_rows)
     dev_by_family = group_by_family(dev_rows)
-    print(
-        f"[sft] device={device} train={len(train_rows)} dev={len(dev_rows)} "
-        f"families={sorted(train_by_family)}"
-    )
+    if is_main:
+        print(
+            f"[sft] device={device} train={len(train_rows)} dev={len(dev_rows)} "
+            f"families={sorted(train_by_family)}"
+        )
 
     config = V2Config(vocab_size=tokenizer.vocab_size, max_len=args.max_len or DEFAULT_MAX_LEN)
     amp_dtype, use_amp = resolve_amp(args.dtype, device)
-    print(
-        f"[sft] max_len per family={FAMILY_MAX_LEN} "
-        f"amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}"
-    )
+    if is_main:
+        print(
+            f"[sft] max_len per family={FAMILY_MAX_LEN} "
+            f"amp={'none' if not use_amp else str(amp_dtype).replace('torch.', '')}"
+        )
     model = RapportV2(config).to(device)
 
     if args.init:
@@ -258,8 +283,10 @@ def main() -> None:
             raise SystemExit(
                 f"init state mismatch: missing={sorted(missing)} unexpected={sorted(unexpected)}"
             )
-        print(f"[sft] init from {args.init}")
-    print(f"[sft] params={model.parameter_count() / 1e6:.2f}M")
+        if is_main:
+            print(f"[sft] init from {args.init}")
+    if is_main:
+        print(f"[sft] params={model.parameter_count() / 1e6:.2f}M")
 
     head_prefixes = (
         "choice_head",
@@ -291,6 +318,19 @@ def main() -> None:
     )
     pos_weight = risk_pos_weight(train_by_family.get("risk", [])).to(device)
 
+    # DDP after the optimizer: the parameters are the same objects. The unused
+    # heads of other families must be tolerated on every step.
+    net = model
+    if args.ddp and world > 1:
+        net = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            find_unused_parameters=True,
+            gradient_as_bucket_view=True,
+        )
+        if is_main:
+            print(f"[sft] DDP world_size={world} local_rank={local_rank}")
+
     weights = None
     if args.family_weights:
         weights = {}
@@ -299,12 +339,27 @@ def main() -> None:
                 continue
             key, value = part.split("=")
             weights[key.strip()] = float(value)
-        print(f"[sft] family weights: {weights}")
-    batcher = FamilyBatcher(train_by_family, args.batch, seed=args.seed, weights=weights)
-    steps_per_epoch = batcher.steps_per_epoch()
+        if is_main:
+            print(f"[sft] family weights: {weights}")
+    batcher = FamilyBatcher(
+        train_by_family, args.batch, seed=args.seed + 100_003 * rank, weights=weights
+    )
+    # One optimizer step consumes accum micro-batches on every rank, i.e.
+    # accum * batch * world rows. steps_per_epoch must therefore use the global
+    # batch, or a 2-GPU run silently trains world_size times more epochs.
+    steps_per_epoch = sum(
+        math.ceil(len(rows) / global_batch) for rows in train_by_family.values()
+    )
     total_steps = max(1, steps_per_epoch * args.epochs // args.accum)
-    fingerprint = _stream_fingerprint(args, steps_per_epoch, train_by_family, config)
-    print(f"[sft] steps/epoch={steps_per_epoch} total={total_steps} stream={fingerprint}")
+    fingerprint = _stream_fingerprint(
+        args, steps_per_epoch, train_by_family, config, world
+    )
+    if is_main:
+        print(
+            f"[sft] device={device} world={world} batch/rank={args.batch} "
+            f"global_batch={global_batch} steps/epoch={steps_per_epoch} "
+            f"total={total_steps} stream={fingerprint}"
+        )
 
     out_dir = args.out
     os.makedirs(out_dir, exist_ok=True)
@@ -338,12 +393,15 @@ def main() -> None:
         micro_total = int(payload.get("micro_total", global_step * args.accum))
         best_score = float(payload.get("best_score", -1.0))
         bad_evals = int(payload.get("bad_evals", 0))
-        print(f"[sft] resumed at step {global_step} (best {best_score:.4f}, bad {bad_evals})")
+        if is_main:
+            print(f"[sft] resumed at step {global_step} (best {best_score:.4f}, bad {bad_evals})")
 
     def parameters() -> list[torch.nn.Parameter]:
         return list(model.parameters())
 
     def save(path: str) -> None:
+        if not is_main:
+            return
         _atomic_save(
             {
                 "model": model.state_dict(),
@@ -396,7 +454,7 @@ def main() -> None:
             base = args.lr if index == 0 else args.head_lr
             group["lr"] = base * lr_scale
         with autocast(device, amp_dtype):
-            output = model(
+            output = net(
                 batch["input_ids"],
                 batch["attention_mask"],
                 batch["dec_positions"],
@@ -426,12 +484,12 @@ def main() -> None:
                 grad_norm = torch.nn.utils.clip_grad_norm_(parameters(), 1.0)
                 optimizer.step()
             global_step += 1
-            if global_step % args.log_every == 0:
+            if is_main and global_step % args.log_every == 0:
                 elapsed = max(1e-6, time.time() - started)
                 print(
                     f"[sft] step {global_step}/{total_steps} ({family}) "
                     f"loss {running / max(1, ran):.4f} "
-                    f"gn {float(grad_norm):.2f} tok/s {tokens_seen / elapsed:.0f} "
+                    f"gn {float(grad_norm):.2f} tok/s {tokens_seen * world / elapsed:.0f} "
                     f"{components}",
                     flush=True,
                 )
@@ -441,24 +499,38 @@ def main() -> None:
                 started = time.time()
             if global_step % args.save_every == 0:
                 save(last_path)
+                if args.ddp and world > 1:
+                    torch.distributed.barrier()
             if global_step % args.eval_every == 0:
-                metrics, score = evaluate(
-                    model, dev_by_family, tokenizer, None, device, amp_dtype=amp_dtype
-                )
-                print(f"[sft] dev @ {global_step}: score={score:.4f} {metrics}", flush=True)
-                save(last_path)
-                save_json(os.path.join(out_dir, "dev_metrics.json"), metrics)
-                if score > best_score:
-                    best_score = score
-                    bad_evals = 0
-                    save(best_path)
-                    print(f"[sft] new best -> {best_path}", flush=True)
-                else:
-                    bad_evals += 1
-                    if bad_evals >= args.patience:
-                        print(f"[sft] early stop at step {global_step}", flush=True)
-                        stop = True
-                        break
+                if args.ddp and world > 1:
+                    torch.distributed.barrier()
+                if is_main:
+                    metrics, score = evaluate(
+                        model, dev_by_family, tokenizer, None, device, amp_dtype=amp_dtype
+                    )
+                    print(f"[sft] dev @ {global_step}: score={score:.4f} {metrics}", flush=True)
+                    save(last_path)
+                    save_json(os.path.join(out_dir, "dev_metrics.json"), metrics)
+                    if score > best_score:
+                        best_score = score
+                        bad_evals = 0
+                        save(best_path)
+                        print(f"[sft] new best -> {best_path}", flush=True)
+                    else:
+                        bad_evals += 1
+                        if bad_evals >= args.patience:
+                            print(f"[sft] early stop at step {global_step}", flush=True)
+                            stop = True
+                if args.ddp and world > 1:
+                    import torch.distributed as dist
+
+                    dist.barrier()
+                    # only rank 0 knows the dev score; every rank must stop
+                    flag = torch.tensor([1 if stop else 0], device=device)
+                    dist.broadcast(flag, src=0)
+                    stop = bool(flag.item())
+                if stop:
+                    break
                 model.train()
 
     # Flush the final partial accumulation window.
@@ -473,19 +545,27 @@ def main() -> None:
             optimizer.step()
         global_step += 1
 
-    if not os.path.isfile(best_path):
+    if is_main and not os.path.isfile(best_path):
         raise SystemExit("no dev-selected checkpoint was produced; refusing to ship a model")
 
-    save_json(
-        os.path.join(out_dir, "train_summary.json"),
-        {
-            "steps": global_step,
-            "best_score": best_score,
-            "params": model.parameter_count(),
-            "config": config.to_dict(),
-        },
-    )
-    print(f"[sft] done: best={best_path} score={best_score:.4f}")
+    if args.ddp and world > 1:
+        import torch.distributed as dist
+
+        dist.barrier()
+        dist.destroy_process_group()
+    if is_main:
+        save_json(
+            os.path.join(out_dir, "train_summary.json"),
+            {
+                "steps": global_step,
+                "best_score": best_score,
+                "params": model.parameter_count(),
+                "config": config.to_dict(),
+                "world_size": world,
+                "batch_per_rank": args.batch,
+            },
+        )
+        print(f"[sft] done: best={best_path} score={best_score:.4f}")
 
 
 if __name__ == "__main__":
