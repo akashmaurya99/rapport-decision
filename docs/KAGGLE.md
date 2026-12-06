@@ -57,7 +57,15 @@ Attach data one of two ways:
   sources over the network (about 30–40 min of CPU), then uses the 1B corpus
   tokenizer from Drive.
 
-SFT is single-GPU today; it is short enough that DDP is not worth the risk.
+SFT runs on **both T4s with DDP** (`torchrun --nproc_per_node=2`), batch 8 per
+rank with activation checkpointing. Before the long job the driver launches a
+2-step, 2-rank self-test; on failure it prints the per-rank traceback (torchrun
+`--tee 3 --log-dir`) and falls back to one GPU at batch 16 so the run still
+completes. The last run passed the self-test and used both GPUs.
+
+Every parameter — including the conditional heads' biases — is forced into the
+loss graph with a zero-coefficient term, which is what lets DDP run with
+`find_unused_parameters=False` (the configuration pretraining already proved).
 
 ## Why the driver cannot publish a dataset itself
 

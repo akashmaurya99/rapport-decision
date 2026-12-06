@@ -106,3 +106,60 @@ def test_tampered_bundle_is_rejected(tokenizer, tmp_path):
     (path / "config.json").write_text("{}")
     with pytest.raises(ValueError):
         Predictor.from_bundle(path, device="cpu")
+
+
+def test_shipped_policy_drives_reliability_not_the_compiled_table(tokenizer, tmp_path):
+    """A bundle that says 'supported' must be reported as supported.
+
+    v2.1's compiled POLICY hard-codes probability as 'withheld'; reading it at
+    inference made every correctly trained bundle emit that stale warning.
+    """
+    config = small_config(tokenizer)
+    model = RapportV2(config).eval()
+    policy = {
+        family: {"status": "experimental", "reason": "default", "test_metric": "n/a"}
+        for family in ("choice", "preference", "probability", "abstention", "scoring", "risk")
+    }
+    policy["probability"] = {
+        "status": "supported",
+        "reason": "0.840 accuracy on the held-out test split.",
+        "test_metric": "accuracy 0.840",
+    }
+    predictor = Predictor(model, tokenizer, config, device="cpu", policy=policy)
+    path = predictor.save_bundle(tmp_path / "bundle")
+    reloaded = Predictor.from_bundle(path, device="cpu")
+    assert reloaded.policy["probability"]["status"] == "supported"
+
+    result = reloaded.predict(
+        DecisionRequest(
+            family="probability",
+            goal="Is the claim true?",
+            state="Water boils at 100C at sea level.",
+            options=(
+                "the claim is supported by the evidence",
+                "the claim is contradicted by the evidence",
+            ),
+        )
+    )
+    assert result.reliability in {"supported", "abstain"}
+    assert "inverted" not in " ".join(result.warnings).lower()
+
+
+def test_bundle_without_a_report_ships_a_neutral_policy(tokenizer, tmp_path):
+    predictor = _predictor(tokenizer)
+    path = predictor.save_bundle(tmp_path / "bundle")
+    reloaded = Predictor.from_bundle(path, device="cpu")
+    assert all(entry["status"] == "experimental" for entry in reloaded.policy.values())
+
+
+def test_degenerate_risk_calibration_is_announced(tokenizer):
+    """All-10.0 risk temperatures mean the fit hit its bound; say so."""
+    predictor = _predictor(tokenizer)
+    predictor.calibration = Calibration(
+        temperatures={},
+        risk_thresholds={category: 0.5 for category in RISK_CATEGORIES},
+        risk_temperatures={category: 10.0 for category in RISK_CATEGORIES},
+    )
+    assert predictor.risk_calibration_is_degenerate()
+    result = predictor.predict(DecisionRequest("risk", "Flag harm.", "text", RISK_CATEGORIES))
+    assert any("not calibrated" in warning.lower() for warning in result.warnings)

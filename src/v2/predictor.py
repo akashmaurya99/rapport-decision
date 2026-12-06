@@ -26,11 +26,14 @@ from .config import (
     V2Config,
 )
 from .data import FAMILY_MAX_LEN, encode_decision, family_max_len
-from .policy import as_dict as policy_dict
-from .policy import family_policy
+from .policy import load_policy, neutral_policy
 from .tokenizer import V2Tokenizer
 
 LISTWISE = frozenset({"choice", "preference", "probability", "abstention"})
+
+# fit_risk_temperatures clamps at this value; every category sitting on it means
+# the fit never converged and the shipped risk thresholds are not calibrated.
+RISK_TEMPERATURE_CLAMP = 10.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,7 @@ class Predictor:
         device: str | torch.device = "cpu",
         calibration: Calibration | None = None,
         family_budgets: Mapping[str, int] | None = None,
+        policy: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         self.model = model.to(torch.device(device)).eval()
         self.tokenizer = tokenizer
@@ -132,6 +136,11 @@ class Predictor:
         # Persisted with the bundle so a future edit to FAMILY_MAX_LEN cannot
         # silently change how an older bundle encodes its inputs.
         self.family_budgets = dict(family_budgets or FAMILY_MAX_LEN)
+        # The bundle owns its reliability claims. Never fall back to the compiled
+        # v2.1 table here: it describes a different, defective run.
+        self.policy = {
+            family: dict(entry) for family, entry in (policy or neutral_policy()).items()
+        }
 
     @classmethod
     def from_bundle(cls, directory: str | os.PathLike[str], device: str = "cpu") -> "Predictor":
@@ -165,6 +174,7 @@ class Predictor:
             device=device,
             calibration=calibration,
             family_budgets=payload.get("max_len_by_family"),
+            policy=load_policy(path),
         )
 
     def save_bundle(self, directory: str | os.PathLike[str]) -> Path:
@@ -181,7 +191,7 @@ class Predictor:
         payload["max_len_by_family"] = dict(self.family_budgets)
         (path / "config.json").write_text(json.dumps(payload, indent=2))
         self.tokenizer.save(path)
-        (path / "policy.json").write_text(json.dumps(policy_dict(), indent=2))
+        (path / "policy.json").write_text(json.dumps(self.policy, indent=2))
         if self.calibration is not None:
             (path / "calibration.json").write_text(
                 json.dumps(
@@ -197,6 +207,21 @@ class Predictor:
             )
         write_checksums(path)
         return path
+
+    def risk_calibration_is_degenerate(self) -> bool:
+        """True when every risk temperature sits on the fit's upper bound."""
+        temperatures = (self.calibration.risk_temperatures if self.calibration else {}) or {}
+        if not temperatures:
+            return False
+        return all(
+            abs(float(value) - RISK_TEMPERATURE_CLAMP) < 1e-6 for value in temperatures.values()
+        )
+
+    def family_status(self, family: str) -> tuple[str, str]:
+        """Return ``(status, reason)`` from this bundle's policy."""
+        entry = self.policy.get(family) or {}
+        status = str(entry.get("status", "experimental"))
+        return status, str(entry.get("reason", ""))
 
     @torch.no_grad()
     def predict_batch(self, requests: Sequence[DecisionRequest]) -> list[DecisionResult]:
@@ -291,9 +316,10 @@ class Predictor:
                         abstained=abstained,
                         thresholds_used=thresholds,
                         truncated=item.truncated,
-                        reliability=("abstain" if abstained else family_policy(family).status),
-                        warnings=(family_policy(family).reason,)
-                        if family_policy(family).status != "supported"
+                        reliability=("abstain" if abstained else self.family_status(family)[0]),
+                        warnings=(self.family_status(family)[1],)
+                        if self.family_status(family)[0] != "supported"
+                        and self.family_status(family)[1]
                         else (),
                     )
                 )
@@ -311,9 +337,10 @@ class Predictor:
                         abstained=False,
                         thresholds_used={},
                         truncated=item.truncated,
-                        reliability=family_policy(family).status,
-                        warnings=(family_policy(family).reason,)
-                        if family_policy(family).status != "supported"
+                        reliability=self.family_status(family)[0],
+                        warnings=(self.family_status(family)[1],)
+                        if self.family_status(family)[0] != "supported"
+                        and self.family_status(family)[1]
                         else (),
                     )
                 )
@@ -324,6 +351,13 @@ class Predictor:
                     value >= thresholds.get(name, 1.0) if name in thresholds else value >= 0.5
                     for name, value in zip(RISK_CATEGORIES, values)
                 )
+                risk_warnings = [reason for reason in [self.family_status("risk")[1]] if reason]
+                if self.risk_calibration_is_degenerate():
+                    risk_warnings.append(
+                        "Risk probabilities are not calibrated (the fit hit its "
+                        "bound). Treat the flags as uncalibrated signals, never as "
+                        "a safety gate."
+                    )
                 results.append(
                     DecisionResult(
                         family=family,
@@ -336,8 +370,8 @@ class Predictor:
                         abstained=False,
                         thresholds_used=thresholds,
                         truncated=item.truncated,
-                        reliability="experimental",
-                        warnings=(family_policy("risk").reason,),
+                        reliability=self.family_status("risk")[0],
+                        warnings=tuple(risk_warnings),
                     )
                 )
         return results

@@ -1,10 +1,11 @@
-"""Minimal local Gradio UI for testing a RAPPORT v2 bundle.
+"""Local Gradio UI for a shipped RAPPORT v3 bundle.
 
 Run from the repository root:
 
     RAPPORT_BUNDLE=/path/to/bundle .venv/bin/python app.py
 
-Open http://127.0.0.1:7860
+Open http://127.0.0.1:7860. The UI reads the bundle's own ``policy.json``; it
+never presents a head as supported unless the held-out report said so.
 """
 
 from __future__ import annotations
@@ -15,14 +16,47 @@ import time
 from typing import Any
 
 import gradio as gr
+import torch
 
 from src.v2.config import FAMILIES, RISK_CATEGORIES
-from src.v2.policy import as_dict as policy_dict
 from src.v2.predictor import DecisionRequest, Predictor
 
-BUNDLE = os.environ.get("RAPPORT_BUNDLE", "runs/v2/bundle_v21")
-DEVICE = os.environ.get("RAPPORT_DEVICE", "cpu")
+
+def _resolve_bundle() -> str:
+    candidates = [
+        os.environ.get("RAPPORT_BUNDLE", ""),
+        "runs/v3/bundle",
+        "runs/v2/bundle_v21",
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(os.path.join(candidate, "config.json")):
+            return candidate
+    raise SystemExit(
+        "No bundle found. Download the SFT bundle and run:\n"
+        "  RAPPORT_BUNDLE=/path/to/bundle .venv/bin/python app.py"
+    )
+
+
+def _resolve_device() -> str:
+    explicit = os.environ.get("RAPPORT_DEVICE", "")
+    if explicit:
+        return explicit
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
+
+
+BUNDLE = _resolve_bundle()
+DEVICE = _resolve_device()
 PREDICTOR = Predictor.from_bundle(BUNDLE, device=DEVICE)
+SUPPORTED = tuple(
+    family
+    for family, entry in PREDICTOR.policy.items()
+    if entry.get("status") == "supported"
+)
+
 
 FAMILY_GOALS = {
     "choice": "Select the correct answer.",
@@ -194,11 +228,12 @@ def decide(family: str, goal: str, state: str, options_text: str):
     return render(payload, options, latency_ms), payload
 
 
-with gr.Blocks(title="RAPPORT v2.1") as demo:
+with gr.Blocks(title="RAPPORT v3") as demo:
     gr.HTML(
-        '<div id="rapport-header"><div class="eyebrow">RAPPORT / DECISION MODEL</div>'
+        '<div id="rapport-header"><div class="eyebrow">RAPPORT / DECISION MODEL / v3</div>'
         "<h1>Decision tester</h1>"
-        "<p>One forward pass. Typed decisions, calibrated confidence, explicit abstention.</p></div>"
+        "<p>One forward pass. Typed decisions, calibrated confidence, explicit abstention. "
+        f"Supported heads: {', '.join(SUPPORTED) or 'none (research preview)'}.</p></div>"
     )
     with gr.Row(equal_height=False):
         with gr.Column(scale=5, elem_classes="panel", elem_id="input-panel"):
@@ -229,10 +264,10 @@ with gr.Blocks(title="RAPPORT v2.1") as demo:
             with gr.Accordion("Raw result", open=False):
                 raw = gr.JSON()
 
-    with gr.Accordion("Reliability policy", open=False):
+    with gr.Accordion("Reliability policy (from this bundle)", open=False):
         policy_md = "\n".join(
             f"| {family_name} | **{info['status']}** | {info['test_metric']} | {info['reason']} |"
-            for family_name, info in policy_dict().items()
+            for family_name, info in PREDICTOR.policy.items()
         )
         gr.Markdown("| Family | Status | Test metric | Reason |\n|---|---|---|---|\n" + policy_md)
 

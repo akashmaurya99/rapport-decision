@@ -26,7 +26,6 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from src.v2.config import RISK_CATEGORIES  # noqa: E402
-from src.v2.policy import as_dict as policy_dict  # noqa: E402
 from src.v2.predictor import DecisionRequest, Predictor  # noqa: E402
 
 
@@ -63,16 +62,20 @@ def main() -> int:
     parser.add_argument("--state", default="")
     parser.add_argument("--option", action="append", default=[])
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--policy", action="store_true", help="print the reliability policy")
+    parser.add_argument(
+        "--policy",
+        action="store_true",
+        help="print the reliability policy shipped in --bundle (required)",
+    )
     args = parser.parse_args()
 
-    if args.policy:
-        print(json.dumps(policy_dict(), indent=2))
-        return 0
     if not args.bundle:
-        parser.error("--bundle is required unless --policy is used")
+        parser.error("--bundle is required")
 
     predictor = Predictor.from_bundle(args.bundle, device=args.device)
+    if args.policy:
+        print(json.dumps(predictor.policy, indent=2))
+        return 0
 
     if args.json:
         text = sys.stdin.read() if args.json == "-" else open(args.json).read()

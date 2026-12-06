@@ -74,9 +74,11 @@ def main() -> None:
             f"tokenizer vocab {tokenizer.vocab_size} != config vocab {config.vocab_size}"
         )
     calibration = Calibration.load(args.calibration) if args.calibration else None
-    predictor = Predictor(model, tokenizer, config, device="cpu", calibration=calibration)
-    path = predictor.save_bundle(args.out)
-    (path / "README.md").write_text(README)
+
+    # The policy must be derived *before* save_bundle, because the bundle's
+    # policy.json is written (and checksummed) there and Predictor reads it at
+    # inference. Writing it afterwards made the checksums and inference disagree.
+    policy = None
     if args.report:
         from src.v2.policy import derive_policy
 
@@ -89,8 +91,18 @@ def main() -> None:
             }
             for family, item in derive_policy(report).items()
         }
-        (path / "policy.json").write_text(json.dumps(policy, indent=2))
         print(f"[export] policy derived from {args.report}")
+    else:
+        print(
+            "[export] WARNING: no --report; shipping a neutral policy "
+            "(no head is presented as validated)"
+        )
+
+    predictor = Predictor(
+        model, tokenizer, config, device="cpu", calibration=calibration, policy=policy
+    )
+    path = predictor.save_bundle(args.out)
+    (path / "README.md").write_text(README)
     write_checksums(path)
     print(f"[export] bundle -> {path} (SHA256SUMS written)")
     print(f"[export] params={model.parameter_count()}")

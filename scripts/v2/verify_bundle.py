@@ -15,7 +15,6 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from src.v2.bundle import verify_checksums  # noqa: E402
-from src.v2.policy import as_dict as policy_dict  # noqa: E402
 from src.v2.predictor import DecisionRequest, Predictor  # noqa: E402
 
 
@@ -29,8 +28,13 @@ def main() -> int:
     print(f"[verify] {len(checksums)} files, checksums OK")
 
     predictor = Predictor.from_bundle(args.bundle, device=args.device)
-    print(f"[verify] schema OK; supported={list(policy_dict())}")
-    print(json.dumps(policy_dict(), indent=2))
+    supported = [
+        family
+        for family, entry in predictor.policy.items()
+        if entry.get("status") == "supported"
+    ]
+    print(f"[verify] schema OK; supported={supported}")
+    print(json.dumps(predictor.policy, indent=2))
 
     result = predictor.predict(
         DecisionRequest(
