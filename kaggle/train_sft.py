@@ -326,7 +326,10 @@ def main() -> None:
             accum=accum,
             per_rank=per_rank,
             eval_every=eval_every,
-            grad_checkpoint=True,
+            # DDP + activation checkpointing + find_unused_parameters conflicts
+            # (checkpointed params have no grad at the end of forward). At batch
+            # 8/GPU the scoring peak is ~10 GB, so DDP does not need it.
+            grad_checkpoint=(world == 1),
             scoring_batch=int(os.environ.get("RAPPORT_SFT_SCORING_BATCH", "8")),
         )
         env = {
@@ -337,13 +340,42 @@ def main() -> None:
         }
         log(
             f"gpus={gpus} world={world} batch/rank={per_rank} "
-            f"grad_checkpoint=True argv={' '.join(argv)}"
+            f"grad_checkpoint={world == 1} argv={' '.join(argv)}"
         )
+        started_train = time.time()
         proc = run(argv, cwd=REPO, timeout=21600, env=env)
+        # If DDP dies immediately, do not leave the user blocked: retry on one
+        # GPU with checkpointing, which is known to fit. Log it loudly.
+        if proc.returncode != 0 and world > 1 and time.time() - started_train < 300:
+            log("DDP launch failed quickly; falling back to one GPU with checkpointing")
+            log(f"ddp stdout tail:\n{(proc.stdout or '')[-3000:]}")
+            log(f"ddp stderr tail:\n{(proc.stderr or '')[-3000:]}")
+            shutil.rmtree(os.path.join(RUN, "sft"), ignore_errors=True)
+            argv = build_train_command(
+                python=sys.executable,
+                world=1,
+                sft_dir=sft_dir,
+                tokenizer=tokenizer,
+                checkpoint=checkpoint,
+                out=os.path.join(RUN, "sft"),
+                epochs=epochs,
+                accum=accum,
+                per_rank=16,
+                eval_every=eval_every,
+                grad_checkpoint=True,
+                scoring_batch=int(os.environ.get("RAPPORT_SFT_SCORING_BATCH", "8")),
+            )
+            log(f"fallback argv={' '.join(argv)}")
+            proc = run(argv, cwd=REPO, timeout=21600, env=env)
+            STATE["fallback_single_gpu"] = True
         STATE["train_returncode"] = proc.returncode
         log((proc.stdout or "")[-2000:])
         if proc.returncode != 0:
-            raise RuntimeError(f"SFT failed:\n{proc.stderr[-1200:]}")
+            raise RuntimeError(
+                f"SFT failed (exit {proc.returncode})\n"
+                f"STDOUT tail:\n{(proc.stdout or '')[-3000:]}\n"
+                f"STDERR tail:\n{(proc.stderr or '')[-3000:]}"
+            )
 
         STATE["stage"] = "evaluate"
         write_summary()

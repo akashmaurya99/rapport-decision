@@ -339,11 +339,13 @@ def main() -> None:
     # heads of other families must be tolerated on every step.
     net = model
     if args.ddp and world > 1:
+        # ``find_unused_parameters`` is required (one family per batch leaves the
+        # other heads without gradients). ``gradient_as_bucket_view`` is not
+        # compatible with it on current torch, and it failed at construction.
         net = torch.nn.parallel.DistributedDataParallel(
             model,
             device_ids=[local_rank] if device.type == "cuda" else None,
             find_unused_parameters=True,
-            gradient_as_bucket_view=True,
         )
         if is_main:
             print(f"[sft] DDP world_size={world} local_rank={local_rank}")

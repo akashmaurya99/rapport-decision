@@ -121,17 +121,21 @@ def test_sft_driver_builds_a_two_gpu_checkpointed_command():
     driver = _load("train_sft.py")
     common = dict(
         python="py", sft_dir="/d", tokenizer="/t", checkpoint="/c", out="/o",
-        epochs=3, accum=4, eval_every=1000, grad_checkpoint=True, scoring_batch=8,
+        epochs=3, accum=4, eval_every=1000, grad_checkpoint=False, scoring_batch=8,
     )
     two = driver.build_train_command(world=2, per_rank=8, **common)
     joined = " ".join(two)
     assert "torch.distributed.run" in joined
     assert "--nproc_per_node=2" in joined and "--ddp" in two
-    assert "--grad-checkpoint" in two
+    # DDP + checkpointing + find_unused_parameters conflicts, so the 2-GPU
+    # command must NOT enable checkpointing; batch 8/rank fits without it.
+    assert "--grad-checkpoint" not in two
     assert two[two.index("--batch") + 1] == "8"
     assert two[two.index("--scoring-batch") + 1] == "8"
 
-    one = driver.build_train_command(world=1, per_rank=16, **common)
+    one = driver.build_train_command(
+        world=1, per_rank=16, **{**common, "grad_checkpoint": True}
+    )
     single = " ".join(one)
     assert "torch.distributed.run" not in single and "--ddp" not in one
     assert one[one.index("--batch") + 1] == "16"
