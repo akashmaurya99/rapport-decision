@@ -200,12 +200,13 @@ def test_unused_heads_receive_zero_gradients(tokenizer):
         batch["block_ids"],
     )
     loss, _ = total_loss("choice", output, batch["labels"])
-    aux = 0.0 * (
-        model.choice_head.weight.sum()
-        + model.score_head.weight.sum()
-        + model.binary_head.weight.sum()
+    aux = 0.0 * sum(
+        parameter.sum() for parameter in model.parameters() if parameter.requires_grad
     )
     (loss + aux).backward()
+    # weights *and* biases: the bias was the actual DDP crash cause
     assert model.score_head.weight.grad is not None
-    assert model.binary_head.weight.grad is not None
+    assert model.score_head.bias.grad is not None
+    assert model.binary_head.bias.grad is not None
     assert torch.count_nonzero(model.score_head.weight.grad) == 0
+    assert torch.count_nonzero(model.score_head.bias.grad) == 0

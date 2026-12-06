@@ -349,10 +349,10 @@ def main() -> None:
             accum=accum,
             per_rank=per_rank,
             eval_every=eval_every,
-            # DDP + activation checkpointing + find_unused_parameters conflicts
-            # (checkpointed params have no grad at the end of forward). At batch
-            # 8/GPU the scoring peak is ~10 GB, so DDP does not need it.
-            grad_checkpoint=(world == 1),
+            # Checkpointing is DDP-safe once find_unused_parameters is False and
+            # every parameter (biases included) is in the graph; it also keeps
+            # 8x2048 well below the limit if SDPA falls back to the math kernel.
+            grad_checkpoint=True,
             scoring_batch=int(os.environ.get("RAPPORT_SFT_SCORING_BATCH", "8")),
             log_dir=os.path.join(WORK, "ddp_logs") if world > 1 else None,
         )
@@ -364,7 +364,7 @@ def main() -> None:
         }
         log(
             f"gpus={gpus} world={world} batch/rank={per_rank} "
-            f"grad_checkpoint={world == 1} argv={' '.join(argv)}"
+            f"grad_checkpoint=True argv={' '.join(argv)}"
         )
         if world > 1:
             # 2-step DDP self-test: if this fails, the per-rank launcher logs name

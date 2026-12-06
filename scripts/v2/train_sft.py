@@ -353,6 +353,9 @@ def main() -> None:
         )
         if is_main:
             print(f"[sft] DDP world_size={world} local_rank={local_rank}")
+    # Model init must be identical, but dropout should differ per rank; pretraining
+    # seeds the same way. The batcher already uses seed + 100003*rank.
+    torch.manual_seed(args.seed + rank)
 
     weights = None
     if args.family_weights:
@@ -418,9 +421,9 @@ def main() -> None:
                 "--family-weights/--seed or the corpus makes resume replay the wrong "
                 "rows. Start a fresh run instead."
             )
-        if payload.get("torch_rng") is not None:
+        if rank == 0 and payload.get("torch_rng") is not None:
             torch.set_rng_state(payload["torch_rng"])
-        if payload.get("cuda_rng") and torch.cuda.is_available():
+        if rank == 0 and payload.get("cuda_rng") and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(payload["cuda_rng"])
         global_step = int(payload.get("step", 0))
         micro_total = int(payload.get("micro_total", global_step * args.accum))
@@ -503,10 +506,15 @@ def main() -> None:
             # add them with a zero coefficient: the value is unchanged and their
             # gradient is zero, but DDP marks them ready (same as pretraining,
             # which runs find_unused_parameters=False successfully).
-            aux = 0.0 * (
-                model.choice_head.weight.sum()
-                + model.score_head.weight.sum()
-                + model.binary_head.weight.sum()
+            # Every parameter, including biases, must be in the graph: a family
+            # batch consumes one head, leaving the other heads' weights *and
+            # biases* without gradients. DDP with find_unused_parameters=False
+            # then dies on the *second* forward ("parameters that were not used
+            # in producing loss"). Covering only the weights was the bug.
+            aux = 0.0 * sum(
+                parameter.sum()
+                for parameter in model.parameters()
+                if parameter.requires_grad
             )
             loss = (loss + aux) / args.accum
         if scaler is not None:
