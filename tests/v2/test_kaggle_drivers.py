@@ -113,3 +113,27 @@ def test_locate_corpus_input_unzips_a_dataset(tmp_path):
     driver.WORK = str(tmp_path / "work")
     found = driver.locate_corpus_input(str(tmp_path / "input"))
     assert found and os.path.isfile(os.path.join(found, "manifest.json"))
+
+
+def test_sft_driver_builds_a_two_gpu_checkpointed_command():
+    # This is the regression that caused three identical 14.5 GB OOMs: the
+    # launcher silently kept using one GPU with batch 16 and no checkpointing.
+    driver = _load("train_sft.py")
+    common = dict(
+        python="py", sft_dir="/d", tokenizer="/t", checkpoint="/c", out="/o",
+        epochs=3, accum=4, eval_every=1000, grad_checkpoint=True, scoring_batch=8,
+    )
+    two = driver.build_train_command(world=2, per_rank=8, **common)
+    joined = " ".join(two)
+    assert "torch.distributed.run" in joined
+    assert "--nproc_per_node=2" in joined and "--ddp" in two
+    assert "--grad-checkpoint" in two
+    assert two[two.index("--batch") + 1] == "8"
+    assert two[two.index("--scoring-batch") + 1] == "8"
+
+    one = driver.build_train_command(world=1, per_rank=16, **common)
+    single = " ".join(one)
+    assert "torch.distributed.run" not in single and "--ddp" not in one
+    assert one[one.index("--batch") + 1] == "16"
+    # checkpointing is required on one GPU too, or 16 x 2048 OOMs again
+    assert "--grad-checkpoint" in one

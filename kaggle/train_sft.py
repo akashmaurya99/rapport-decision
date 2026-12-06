@@ -220,6 +220,52 @@ def rebuild_sft() -> str:
     return out
 
 
+def build_train_command(
+    *,
+    python: str,
+    world: int,
+    sft_dir: str,
+    tokenizer: str,
+    checkpoint: str,
+    out: str,
+    epochs: int,
+    accum: int,
+    per_rank: int,
+    eval_every: int,
+    grad_checkpoint: bool,
+    scoring_batch: int,
+) -> list[str]:
+    """Build the SFT argv. Pure so a test can prove DDP/checkpointing are on.
+
+    An earlier version of this driver silently kept launching one GPU with batch
+    16 because a string patch did not apply; the function now makes the launcher
+    testable.
+    """
+    common = [
+        "--data-dir", sft_dir,
+        "--tokenizer", tokenizer,
+        "--init", checkpoint,
+        "--out", out,
+        "--epochs", str(epochs),
+        "--batch", str(per_rank),
+        "--accum", str(accum),
+        "--dtype", "float16",
+        "--family-weights", "choice=2.0,scoring=1.5,risk=1.5",
+        "--eval-every", str(eval_every),
+        "--patience", "4",
+    ]
+    if grad_checkpoint:
+        common.append("--grad-checkpoint")
+    if scoring_batch:
+        common.extend(["--scoring-batch", str(scoring_batch)])
+    if world > 1:
+        return [
+            python, "-m", "torch.distributed.run", "--standalone",
+            f"--nproc_per_node={world}", "scripts/v2/train_sft.py", "--ddp", *common,
+        ]
+    return [python, "-m", "scripts.v2.train_sft", *common]
+
+
 def main() -> None:
     os.makedirs(RUN, exist_ok=True)
     try:
@@ -236,37 +282,40 @@ def main() -> None:
 
         STATE["stage"] = "train"
         write_summary()
-        proc = run(
-            [
-                sys.executable,
-                "-m",
-                "scripts.v2.train_sft",
-                "--data-dir",
-                sft_dir,
-                "--tokenizer",
-                tokenizer,
-                "--init",
-                checkpoint,
-                "--out",
-                os.path.join(RUN, "sft"),
-                "--epochs",
-                "3",
-                "--batch",
-                "16",
-                "--accum",
-                "4",
-                "--dtype",
-                "float16",
-                "--family-weights",
-                "choice=2.0,scoring=1.5,risk=1.5",
-                "--eval-every",
-                "250",
-                "--patience",
-                "4",
-            ],
-            cwd=REPO,
-            timeout=21600,
+        gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        STATE["gpus"] = gpus
+        if gpus < 1:
+            raise RuntimeError("no CUDA device visible to the SFT driver")
+        world = 2 if gpus >= 2 else 1
+        per_rank = int(os.environ.get("RAPPORT_SFT_BATCH", "8" if world == 2 else "16"))
+        eval_every = int(os.environ.get("RAPPORT_SFT_EVAL_EVERY", "500"))
+        epochs = int(os.environ.get("RAPPORT_SFT_EPOCHS", "3"))
+        accum = int(os.environ.get("RAPPORT_SFT_ACCUM", "4"))
+        argv = build_train_command(
+            python=sys.executable,
+            world=world,
+            sft_dir=sft_dir,
+            tokenizer=tokenizer,
+            checkpoint=checkpoint,
+            out=os.path.join(RUN, "sft"),
+            epochs=epochs,
+            accum=accum,
+            per_rank=per_rank,
+            eval_every=eval_every,
+            grad_checkpoint=True,
+            scoring_batch=int(os.environ.get("RAPPORT_SFT_SCORING_BATCH", "8")),
         )
+        env = {
+            **os.environ,
+            # fragmentation was part of the OOM; this lets the allocator reuse blocks
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "OMP_NUM_THREADS": "1",
+        }
+        log(
+            f"gpus={gpus} world={world} batch/rank={per_rank} "
+            f"grad_checkpoint=True argv={' '.join(argv)}"
+        )
+        proc = run(argv, cwd=REPO, timeout=21600, env=env)
         STATE["train_returncode"] = proc.returncode
         log((proc.stdout or "")[-2000:])
         if proc.returncode != 0:
