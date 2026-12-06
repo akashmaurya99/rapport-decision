@@ -111,3 +111,35 @@ def test_choice_policy_accepts_the_test_report_metric_name():
     assert policy["choice"].status == "experimental"
     assert "No normalized_accuracy" not in policy["choice"].reason
     assert "0.093" in policy["choice"].test_metric
+
+
+def test_scoring_needs_absolute_accuracy_not_only_pairwise():
+    """v3: pairwise 0.562 but normalized MAE -0.012 must stay experimental."""
+    from src.v2.policy import derive_policy
+
+    report = {
+        "scoring": {
+            "pairwise": 0.562,
+            "spearman": 0.146,
+            "normalized_mae": -0.012,
+            "mae": 0.242,
+        }
+    }
+    policy = derive_policy(report)
+    assert policy["scoring"].status == "experimental"
+    assert "do not rank" in policy["scoring"].reason
+    assert "normalized MAE -0.012" in policy["scoring"].reason
+
+
+def test_scoring_is_supported_only_when_it_beats_a_constant_baseline():
+    from src.v2.policy import derive_policy
+
+    report = {
+        "scoring": {
+            "pairwise": 0.63,
+            "spearman": 0.31,
+            "normalized_mae": 0.18,
+            "mae": 0.190,
+        }
+    }
+    assert derive_policy(report)["scoring"].status == "supported"

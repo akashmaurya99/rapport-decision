@@ -84,7 +84,10 @@ STATUS_RULES: dict[str, tuple[str, float]] = {
     "abstention": ("accuracy", 0.75),
     "preference": ("accuracy", 0.60),
     "choice": ("normalized_accuracy", 0.15),
-    "scoring": ("pairwise", 0.55),
+    # Pairwise alone is not enough: the v3 head scores pairwise 0.562 while its
+    # normalized MAE is negative (worse than predicting the mean), so the extra
+    # gate is applied in the branch below.
+    "scoring": ("pairwise", 0.60),
     "risk": ("macro_f1", 0.30),
 }
 
@@ -147,10 +150,24 @@ def derive_policy(report: dict) -> dict[str, FamilyPolicy]:
             derived[family] = FamilyPolicy(status, reason, f"macro-F1 {value:.3f}")
             continue
         if family == "scoring":
-            reason = f"Pairwise {value:.3f} on the held-out test split; " + (
-                "ranking is usable with review."
-                if status == "supported"
-                else "weak ordering, do not rank automatically."
+            normalized_mae = metrics.get("normalized_mae")
+            spearman = metrics.get("spearman")
+            # Ranking above chance is not enough to ship a scorer: the absolute
+            # scores must also beat a constant baseline, or "0.31" means nothing.
+            usable = value >= 0.60 and (
+                not isinstance(normalized_mae, (int, float)) or float(normalized_mae) > 0.05
+            )
+            status = "supported" if usable else "experimental"
+            detail = f"Pairwise {value:.3f}"
+            if isinstance(spearman, (int, float)):
+                detail += f", Spearman {float(spearman):.3f}"
+            if isinstance(normalized_mae, (int, float)):
+                detail += f", normalized MAE {float(normalized_mae):.3f}"
+            reason = detail + (
+                "; usable for ranking with review."
+                if usable
+                else "; weak ordering and worse-than-baseline absolute error, "
+                "do not rank automatically."
             )
         elif family == "choice":
             reason = f"Accuracy {value:.3f} above a 4-way chance of 0.25; " + (

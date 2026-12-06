@@ -29,9 +29,10 @@ SFT_ACCUM ?= 4
 WEIGHTS ?= choice=2.0,scoring=1.5,risk=1.5
 DISTILL_SHARE ?= 0.10
 BUNDLE ?= $(RUNS)/bundle
+REPORT ?= $(RUNS)/report_test/report.json
 
 .PHONY: help install test lint data-status preflight corpus distill near-dup decontaminate \
-        tokenizer pretrain pilot train eval export predict verify ui smoke all clean
+        tokenizer pretrain pilot train eval eval-bundle export predict verify ui smoke all clean
 
 help:
 	@echo "Data:"
@@ -46,7 +47,8 @@ help:
 	@echo "  make pretrain       from-scratch MLM on the 1B stream (0% synthetic)"
 	@echo "  make pilot          same recipe on the 300M pilot corpus"
 	@echo "  make train          multi-task SFT on real + 10% distillation"
-	@echo "  make eval           held-out evaluation + calibration"
+	@echo "  make eval           held-out evaluation + calibration (from a checkpoint)"
+	@echo "  make eval-bundle    verify the shipped bundle on held-out data"
 	@echo "  make export         deployable bundle + SHA256SUMS"
 	@echo "  make verify         verify bundle checksums, load, smoke prediction"
 	@echo "  make predict        print the bundle reliability policy"
@@ -120,9 +122,14 @@ eval:
 	$(PYTHON) -m scripts.v2.evaluate --data-dir $(SFT_DATA) --tokenizer $(TOKENIZER) \
 		--checkpoint $(RUNS)/sft/best.pt --out $(RUNS)/report --dtype $(DTYPE)
 
+eval-bundle:
+	$(PYTHON) -m scripts.v2.evaluate_bundle --bundle $(BUNDLE) --data-dir $(SFT_DATA) \
+		--out $(RUNS)/report_test
+
 export:
 	$(PYTHON) -m scripts.v2.export --checkpoint $(RUNS)/sft/best.pt \
-		--tokenizer $(TOKENIZER) --out $(BUNDLE) --calibration $(RUNS)/report/calibration.json
+		--tokenizer $(TOKENIZER) --out $(BUNDLE) --calibration $(RUNS)/report/calibration.json \
+		--report $(REPORT)
 
 predict:
 	$(PYTHON) -m scripts.v2.predict --bundle $(BUNDLE) --policy

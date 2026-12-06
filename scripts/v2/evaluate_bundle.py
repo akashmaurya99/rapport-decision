@@ -96,6 +96,11 @@ def main() -> None:
     parser.add_argument("--out", default="")
     parser.add_argument("--device", default="")
     parser.add_argument("--limit", type=int, default=0, help="first N rows per family (smoke)")
+    parser.add_argument(
+        "--families",
+        default="",
+        help="comma-separated subset, e.g. probability,abstention (default: all)",
+    )
     args = parser.parse_args()
 
     from scripts.v2.common import choose_device, group_by_family, read_rows, save_json
