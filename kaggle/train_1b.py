@@ -349,30 +349,26 @@ def gate() -> dict:
     return STATE["gate"]
 
 
-def plan_budget(gate_result: dict | None) -> dict:
-    if gate_result is None:
-        # Resuming: the session already proved the GPUs, and the budget is the
-        # original schedule. Skip a redundant 5-minute benchmark.
-        use_ddp, world, batch, accum = True, 2, 12, 3
-        blended = 70_000.0
-    else:
-        rates = gate_result["results"]
-        single = {r["seq"]: r["tok_per_s"] for r in rates if r["mode"] == "single"}
-        ddp = {r["seq"]: r["tok_per_s"] for r in rates if r["mode"] == "ddp"}
-        use_ddp = gate_result["ok"]
-        chosen = ddp if use_ddp else single
-        r512, r2048 = max(1, chosen.get(512, 1)), max(1, chosen.get(2048, 1))
-        r1024 = max(1, int((r512 * r2048) ** 0.5))
-        weights = {512: 0.35, 1024: 0.25, 2048: 0.40}
-        blended = 1.0 / sum(weights[s] / {512: r512, 1024: r1024, 2048: r2048}[s] for s in weights)
-        blended *= SPEED_FACTOR
-        world = 2 if use_ddp else 1
-        batch, accum = (12, 3) if use_ddp else (24, 3)
+def plan_budget(gate_result: dict) -> dict:
+    rates = gate_result["results"]
+    single = {r["seq"]: r["tok_per_s"] for r in rates if r["mode"] == "single"}
+    ddp = {r["seq"]: r["tok_per_s"] for r in rates if r["mode"] == "ddp"}
+    use_ddp = gate_result["ok"]
+    chosen = ddp if use_ddp else single
+    r512, r2048 = max(1, chosen.get(512, 1)), max(1, chosen.get(2048, 1))
+    r1024 = max(1, int((r512 * r2048) ** 0.5))
+    weights = {512: 0.35, 1024: 0.25, 2048: 0.40}
+    blended = 1.0 / sum(weights[s] / {512: r512, 1024: r1024, 2048: r2048}[s] for s in weights)
+    blended *= SPEED_FACTOR
     elapsed = time.time() - STATE["started"]
     usable = max(3600.0, SESSION_LIMIT - elapsed - MARGIN)
+    world = 2 if use_ddp else 1
+    batch, accum = (12, 3) if use_ddp else (24, 3)
     avg_seq = 0.75 * (0.35 * 512 + 0.25 * 1024 + 0.40 * 2048) + 0.25 * 2048
     tokens_per_step = batch * accum * world * avg_seq
-    budget_tokens = TOKENS_TARGET if RESUME_PATH else min(TOKENS_TARGET, int(blended * usable))
+    budget_tokens = (
+        TOKENS_TARGET if RESUME_PATH else min(TOKENS_TARGET, int(blended * usable))
+    )
     steps = max(1, int(budget_tokens / tokens_per_step))
     plan = {
         "world": world,
@@ -508,7 +504,7 @@ def main() -> None:
             download_corpus()
         verify_corpus()
         preflight()
-        plan = plan_budget(None if RESUME_PATH else gate())
+        plan = plan_budget(gate())
         train(plan)
         package()
         STATE["ok"] = True

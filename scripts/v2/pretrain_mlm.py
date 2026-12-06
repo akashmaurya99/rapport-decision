@@ -875,7 +875,12 @@ def main() -> None:
     start_time = time.time()
     total_micro = steps * args.accum
     micro = start_micro
-    gate_saved = False
+    # A resumed run is already past the gate threshold, so it must not overwrite
+    # the original <out>-gate.pt with a late copy.
+    gate_saved = bool(
+        args.gate_tokens > 0
+        and start_step * tokens_per_step * world >= args.gate_tokens
+    )
     seq_weights = torch.tensor([weight for _, weight in seq_plan], dtype=torch.float)
 
     def save(path: str, opt_step: int, dev: float | None = None) -> None:
